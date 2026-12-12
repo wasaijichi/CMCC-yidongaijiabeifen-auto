@@ -593,6 +593,153 @@ class CoreUnitTests(unittest.TestCase):
         self.assertIn(f"MAC1|{a}|{b}", mgr.state["done"])
         self.assertEqual(mgr.state["done"][f"MAC1|{a}|{b}"]["cloud"], "ok")
 
+    def test_ydkj_multi_account_pool_migration_dedup_and_routing(self):
+        """验证移动爱家多账号池：旧版单账号迁移、多账号聚合去重、同名摄像头自动消歧与按MAC路由。"""
+        import ydkj_core
+
+        st_file = self.base / "ydkj_pool.json"
+        # 1) 写入旧版单账号格式，确认自动迁移
+        st_file.write_text(
+            json.dumps(
+                {
+                    "device_id": "dev-a",
+                    "phone": "13800001111",
+                    "vss_token": "vss_a",
+                    "sd_token": "sd_a",
+                    "vss_expire": int((time.time() + 72 * 3600) * 1000),
+                    "token_expire": int((time.time() + 72 * 3600) * 1000),
+                }
+            ),
+            encoding="utf-8",
+        )
+        pool = ydkj_core.YdkjAccountPool(state_file=str(st_file))
+        self.assertTrue(pool.logged_in())
+        self.assertEqual(pool.account_count(), 1)
+        self.assertEqual(pool.phone, "13800001111")
+
+        # 2) 添加第二个移动爱家账号，绝不覆盖第一个
+        c2 = pool.create_login_client()
+        c2.phone = "13900002222"
+        c2.vss_token = "vss_b"
+        c2.sd_token = "sd_b"
+        c2.vss_expire = int((time.time() + 70 * 3600) * 1000)
+        c2.token_expire = int((time.time() + 70 * 3600) * 1000)
+        pool.add_or_update_client(c2)
+        self.assertEqual(pool.account_count(), 2)
+
+        # 重载验证持久化
+        pool2 = ydkj_core.YdkjAccountPool(state_file=str(st_file))
+        self.assertEqual(pool2.account_count(), 2)
+
+        # 3) 两个账号各自有同名“客厅”设备，外加一台家庭共享同 MAC 设备（应自动去重）
+        c_a = pool2.get_client("13800001111")
+        c_b = pool2.get_client("13900002222")
+        c_a.get_devices = lambda force=False: [
+            {"mac_id": "MAC_AAAA1111", "mac_name": "客厅", "cloud_status": 1},
+            {"mac_id": "MAC_SHARED99", "mac_name": "大门口", "cloud_status": 1},
+        ]
+        c_b.get_devices = lambda force=False: [
+            {"mac_id": "MAC_BBBB2222", "mac_name": "客厅", "cloud_status": 1},
+            {"mac_id": "MAC_SHARED99", "mac_name": "大门口", "cloud_status": 1},
+        ]
+        routed = []
+        c_a.create_playback = lambda mac, a, b: (routed.append(("A", mac)), {"url": "http://a"})[1]
+        c_b.create_playback = lambda mac, a, b: (routed.append(("B", mac)), {"url": "http://b"})[1]
+
+        devs = pool2.get_devices(force=True)
+        self.assertEqual(len(devs), 3)  # 共享设备去重后应为 3 台，而非 4 台
+        pool2.create_playback("MAC_AAAA1111", 1000, 2000)
+        pool2.create_playback("MAC_BBBB2222", 1000, 2000)
+        self.assertEqual(routed, [("A", "MAC_AAAA1111"), ("B", "MAC_BBBB2222")])
+
+        # 4) 验证多账号同名摄像头自动消歧，防止云端目录互相覆盖
+        mgr = camera_backup.CameraBackupManager(
+            data_dir=str(self.base / "bk_multi"),
+            yk=pool2,
+            transfer_engine=self.engine,
+            ffmpeg_getter=lambda: "fake_ffmpeg",
+        )
+        mgr._refresh_name_disambig(devs)
+        n1 = mgr.device_name("MAC_AAAA1111", devs[0])
+        n2 = mgr.device_name("MAC_BBBB2222", devs[2])
+        n3 = mgr.device_name("MAC_SHARED99", devs[1])
+        self.assertNotEqual(n1, n2)
+        self.assertIn("1111", n1)
+        self.assertIn("2222", n2)
+        self.assertEqual(n3, "大门口")
+
+        # 5) 移除第二个账号后不影响第一个
+        self.assertTrue(pool2.remove_account("13900002222"))
+        self.assertEqual(pool2.account_count(), 1)
+        self.assertEqual(pool2.phone, "13800001111")
+
+    def test_split_cloud_and_ydkj_live_traffic_telemetry(self):
+        """验证分通道实时流量实况：移动云盘上行/下行与移动爱家拉流下行独立精确统计与60s历史队列。"""
+        tid_u = self.board.begin("上传", "a.mp4", 10000)
+        self.board.set_done(tid_u, 4000, delta_bytes=4000)
+        tid_d = self.board.begin("下载", "b.mp4", 10000)
+        self.board.set_done(tid_d, 2500, delta_bytes=2500)
+        self.board.record_ydkj_down(9000)
+
+        tf = self.board.sample_traffic_tick()
+        sp = tf["speeds"]
+        st = tf["stats"]
+        self.assertGreater(sp["cloud_up"], 0)
+        self.assertGreater(sp["cloud_down"], 0)
+        self.assertGreater(sp["ydkj_down"], 0)
+        self.assertEqual(st["today_up"], 4000)
+        self.assertEqual(st["today_down"], 2500)
+        self.assertEqual(st["today_ydkj_down"], 9000)
+        self.assertEqual(st["ydkj_down"], 9000)
+        self.assertEqual(len(tf["history"]), 60)
+        self.assertGreater(tf["history"][-1][2], 0)
+
+    def test_anti_cache_explosion_inflight_reserve_tmp_cap_and_orphan_cleanup(self):
+        """验证防缓存爆炸三重保护：并发在途预留防超发、临时目录孤儿自动清理、已落云/损坏孤儿缓存清理。"""
+        yk = _FakeYdkjClient()
+        mgr = camera_backup.CameraBackupManager(
+            data_dir=str(self.base / "bk_guard"),
+            yk=yk,
+            transfer_engine=self.engine,
+            ffmpeg_getter=lambda: "fake_ffmpeg",
+        )
+        mgr.set_config({"cache_max_gb": 2, "min_free_gb": 1, "tmp_max_gb": 2})
+
+        # 1) 模拟已落盘缓存 1.6GB + 在途预留 500MB -> 再尝试放行 200MB 必须熔断拦截
+        with mock.patch.object(
+            self.engine, "cache_summary", return_value={"staged_bytes": int(1.6 * (1 << 30)), "staged_files": 4}
+        ):
+            mgr._inflight_reserve[0] = int(0.5 * (1 << 30))
+            ok, msg = mgr._disk_guard(extra_reserve_bytes=int(0.2 * (1 << 30)))
+            self.assertFalse(ok)
+            self.assertIn("在途预留", msg)
+            mgr._inflight_reserve.clear()
+
+        # 2) 临时目录中超过30分钟的孤儿 .ts 必须被清掉，而正在活跃拉流的 .ts 必须保留
+        old_ts = Path(mgr.tmp_dir) / "MAC1_1000_2800.ts"
+        act_ts = Path(mgr.tmp_dir) / "MAC1_3000_4800.ts"
+        old_ts.write_bytes(b"O" * 4096)
+        act_ts.write_bytes(b"A" * 4096)
+        old_mtime = time.time() - 3600
+        os.utime(old_ts, (old_mtime, old_mtime))
+        os.utime(act_ts, (old_mtime, old_mtime))
+        mgr.active[0] = {"mac": "MAC1", "start": 3000, "end": 4800}
+        res_clean = mgr.cleanup_tmp(force=False)
+        self.assertEqual(res_clean["removed"], 1)
+        self.assertFalse(old_ts.exists())
+        self.assertTrue(act_ts.exists())
+        mgr.active.clear()
+
+        # 3) pending_uploads 中损坏小文件(<32KB)和已落云记账的残留文件，启动恢复时必须直接清理
+        bad_f = Path(self.engine.staging_dir) / "cam__客厅__2026-12-12__0800-0830__MAC1_1000_2800.mp4"
+        bad_f.write_bytes(b"tiny")
+        done_f = Path(self.engine.staging_dir) / "cam__客厅__2026-12-12__0830-0900__MAC1_2800_4600.mp4"
+        done_f.write_bytes(b"X" * (64 * 1024))
+        mgr.state["done"]["MAC1|2800|4600"] = {"cloud": "ok", "end": 4600}
+        self.engine.recover_pending_tasks()
+        self.assertFalse(bad_f.exists())
+        self.assertFalse(done_f.exists())
+
     def test_ffmpeg_bundled_available(self):
         ff = camera_backup.find_ffmpeg()
         self.assertTrue(bool(ff and os.path.isfile(ff)), f"ffmpeg not found: {ff}")

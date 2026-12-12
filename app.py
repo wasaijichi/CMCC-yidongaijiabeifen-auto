@@ -25,7 +25,7 @@ from logging.handlers import RotatingFileHandler
 from typing import Callable, Optional
 
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
-from PySide6.QtGui import QAction, QColor, QFont, QIcon, QPixmap
+from PySide6.QtGui import QAction, QColor, QFont, QIcon, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -68,7 +68,7 @@ from direct_transfer import (
     TransferBoard,
 )
 from providers import PROVIDER_139
-from ydkj_core import YdkjClient
+from ydkj_core import YdkjAccountPool, YdkjClient
 from yun139_client import Yun139Client, parse_web_cookie
 
 try:
@@ -77,7 +77,9 @@ except ImportError:
     qrcode = None
 
 APP_NAME = "移动爱家监控备份助手"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.0.1"
+GITHUB_REPO_URL = "https://github.com/wasaijichi/CMCC-yidongaijiabeifen-auto"
+GITHUB_AUTHOR = "Wasaijichi"
 AVAILABLE_DRIVES = [chr(c) for c in range(ord("M"), ord("Z") + 1)]
 QR_TTL = 60
 
@@ -534,6 +536,70 @@ def _make_card(parent=None) -> QFrame:
     return card
 
 
+class MiniTrafficSparkline(QWidget):
+    """左下角 60 秒实时三通道流量波形图（零外部图表依赖）：
+    - 蓝线(#1668DC): 移动云盘上行
+    - 青线(#0D9488): 移动云盘下行
+    - 橙线(#EA580C): 移动爱家拉流下行
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedHeight(44)
+        self._history: list[tuple[float, float, float]] = [(0.0, 0.0, 0.0)] * 60
+
+    def set_history(self, hist: list[tuple[float, float, float]]):
+        self._history = hist[-60:] if hist else [(0.0, 0.0, 0.0)] * 60
+        self.update()
+
+    def paintEvent(self, _event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        w = self.width()
+        h = self.height()
+        p.setPen(QPen(QColor("#E2E8F0"), 1))
+        p.setBrush(QColor("#F8FAFC"))
+        p.drawRoundedRect(0, 0, w - 1, h - 1, 6, 6)
+
+        p.setPen(QPen(QColor("#E2E8F0"), 1, Qt.DashLine))
+        p.drawLine(4, h // 2, w - 4, h // 2)
+
+        pts = self._history
+        n = len(pts)
+        if n < 2:
+            return
+        peak = max(128 * 1024.0, max((max(a, b, c) for a, b, c in pts), default=0.0) * 1.15)
+        pad_x = 4.0
+        pad_y = 5.0
+        usable_w = max(1.0, w - pad_x * 2)
+        usable_h = max(1.0, h - pad_y * 2)
+
+        series = (
+            (0, QColor("#1668DC")),  # 云盘上行
+            (1, QColor("#0D9488")),  # 云盘下行
+            (2, QColor("#EA580C")),  # 爱家拉流
+        )
+        for idx, col in series:
+            path = QPainterPath()
+            for i, row in enumerate(pts):
+                x = pad_x + (i / float(n - 1)) * usable_w
+                v = max(0.0, float(row[idx]))
+                y = h - pad_y - min(1.0, v / peak) * usable_h
+                if i == 0:
+                    path.moveTo(x, y)
+                else:
+                    path.lineTo(x, y)
+            p.setPen(QPen(col, 1.6))
+            p.setBrush(Qt.NoBrush)
+            p.drawPath(path)
+
+        p.setPen(QColor("#94A3B8"))
+        f = p.font()
+        f.setPointSize(7)
+        p.setFont(f)
+        p.drawText(w - 64, 11, fmt_speed(peak))
+
+
 def _btn(text: str, variant: str = "", slot=None) -> QPushButton:
     b = QPushButton(text)
     if variant:
@@ -791,12 +857,14 @@ class Cloud139LoginDialog(QDialog):
 # ---------- 弹窗 2：移动爱家摄像头扫码登录 ----------
 
 class YdkjQrDialog(QDialog):
-    def __init__(self, parent, yk: YdkjClient, on_success):
+    def __init__(self, parent, yk, on_success):
         super().__init__(parent)
         self.yk = yk
+        # 若传入多账号池，使用隔离的临时客户端扫码，绝不覆盖现有账号登录态
+        self._login_cli = yk.create_login_client() if hasattr(yk, "create_login_client") else yk
         self.on_success = on_success
         self.bridge = _UiBridge(self)
-        self.setWindowTitle("移动爱家摄像头扫码登录")
+        self.setWindowTitle("添加 / 登录移动爱家摄像头账号")
         self.setFixedSize(360, 410)
         self._stop = False
         self._qr_token = ""
@@ -830,7 +898,7 @@ class YdkjQrDialog(QDialog):
 
         def _work():
             try:
-                url, tok = self.yk.query_qrcode()
+                url, tok = self._login_cli.query_qrcode()
                 self._qr_token = tok
 
                 def _show():
@@ -841,7 +909,7 @@ class YdkjQrDialog(QDialog):
                         self.lbl_qr.setPixmap(pm)
                     else:
                         self.lbl_qr.setText("未安装 qrcode，请改用「网页导入」")
-                    self.lbl_st.setText("请扫码并在手机端点击确认登录")
+                    self.lbl_st.setText("请扫码并在手机端点击确认登录（支持添加多个爱家账号）")
 
                 self.bridge.call(_show)
                 self._poll(tok)
@@ -856,12 +924,14 @@ class YdkjQrDialog(QDialog):
             if self._stop or self._qr_token != tok:
                 return
             try:
-                st, info = self.yk.login_by_qrcode(tok)
+                st, info = self._login_cli.login_by_qrcode(tok)
             except Exception as exc:
                 self.bridge.call(lambda e=exc: self.lbl_st.setText(f"轮询异常：{e}"))
                 continue
             if st == "success":
                 self._stop = True
+                if hasattr(self.yk, "add_or_update_client"):
+                    self.yk.add_or_update_client(self._login_cli)
                 self.bridge.call(lambda i=info: (self.accept(), self.on_success(i)))
                 return
             if st == "expired":
@@ -1400,7 +1470,7 @@ class MainWindow(QMainWindow):
             max_workers=2,
             log_cb=lambda m: log.info("%s", m),
         )
-        self.yk = YdkjClient(state_file=os.path.join(self.data_dir, "ydkj_state.json"))
+        self.yk = YdkjAccountPool(state_file=os.path.join(self.data_dir, "ydkj_state.json"))
         self.backup = CameraBackupManager(
             data_dir=self.data_dir,
             yk=self.yk,
@@ -1512,15 +1582,15 @@ class MainWindow(QMainWindow):
         # 左侧 Fluent 导航栏
         sidebar = QWidget()
         sidebar.setObjectName("Sidebar")
-        sidebar.setFixedWidth(226)
+        sidebar.setFixedWidth(248)
         slay = QVBoxLayout(sidebar)
-        slay.setContentsMargins(14, 20, 14, 16)
+        slay.setContentsMargins(12, 18, 12, 12)
         slay.setSpacing(6)
 
         brand_title = QLabel("📹 移动爱家")
         brand_title.setStyleSheet("font-size:18px; font-weight:800; color:#1668DC; padding-left:6px;")
-        brand_sub = QLabel("监控备份助手 · 云盘直传")
-        brand_sub.setStyleSheet("font-size:11px; color:#64748B; padding-left:6px; margin-bottom:14px;")
+        brand_sub = QLabel(f"监控备份助手 · v{APP_VERSION}")
+        brand_sub.setStyleSheet("font-size:11px; color:#64748B; padding-left:6px; margin-bottom:10px;")
         slay.addWidget(brand_title)
         slay.addWidget(brand_sub)
 
@@ -1542,24 +1612,61 @@ class MainWindow(QMainWindow):
 
         slay.addStretch()
 
-        # 左下角实时速度与防崩溃缓存状态卡片
+        # 左下角：分通道实时流量实况 + 60秒波形图 + 缓存防爆水位卡片
         scard = QFrame()
         scard.setObjectName("SpeedCard")
         s_in = QVBoxLayout(scard)
-        s_in.setContentsMargins(12, 10, 12, 10)
+        s_in.setContentsMargins(10, 9, 10, 9)
         s_in.setSpacing(4)
-        self.lbl_side_speed = QLabel("↑ 0 B/s   ↓ 0 B/s")
-        self.lbl_side_speed.setWordWrap(True)
-        self.lbl_side_speed.setStyleSheet("font-size:12px; font-weight:700; color:#1668DC;")
-        self.lbl_side_cache = QLabel("本地缓存：0 个 · 0 B")
+
+        lbl_tf_hdr = QLabel("📊 实时流量实况")
+        lbl_tf_hdr.setStyleSheet("font-size:11px; font-weight:700; color:#0F172A;")
+        s_in.addWidget(lbl_tf_hdr)
+
+        self.sparkline = MiniTrafficSparkline()
+        s_in.addWidget(self.sparkline)
+
+        self.lbl_side_cloud_spd = QLabel("☁ 云盘  ↑ 0 B/s  ↓ 0 B/s")
+        self.lbl_side_cloud_spd.setStyleSheet("font-size:11px; font-weight:700; color:#1668DC;")
+        self.lbl_side_cloud_day = QLabel("今日云盘：↑ 0 B · ↓ 0 B")
+        self.lbl_side_cloud_day.setStyleSheet("font-size:10px; color:#64748B;")
+
+        self.lbl_side_ydkj_spd = QLabel("📹 爱家  ↓ 0 B/s")
+        self.lbl_side_ydkj_spd.setStyleSheet("font-size:11px; font-weight:700; color:#EA580C;")
+        self.lbl_side_ydkj_day = QLabel("今日爱家拉流：0 B")
+        self.lbl_side_ydkj_day.setStyleSheet("font-size:10px; color:#64748B;")
+
+        self.lbl_side_cache = QLabel("💾 缓存：0 个 · 0 B / 10 GB")
         self.lbl_side_cache.setWordWrap(True)
-        self.lbl_side_cache.setStyleSheet("font-size:11px; color:#15803D;")
-        self.lbl_side_state = QLabel("直传通道就绪 · v1.0.0")
-        self.lbl_side_state.setStyleSheet("font-size:11px; color:#64748B;")
-        s_in.addWidget(self.lbl_side_speed)
+        self.lbl_side_cache.setStyleSheet("font-size:10px; font-weight:600; color:#15803D; margin-top:2px;")
+
+        self.pb_side_cache = QProgressBar()
+        self.pb_side_cache.setRange(0, 100)
+        self.pb_side_cache.setValue(0)
+        self.pb_side_cache.setTextVisible(False)
+        self.pb_side_cache.setFixedHeight(5)
+
+        s_in.addWidget(self.lbl_side_cloud_spd)
+        s_in.addWidget(self.lbl_side_cloud_day)
+        s_in.addWidget(self.lbl_side_ydkj_spd)
+        s_in.addWidget(self.lbl_side_ydkj_day)
         s_in.addWidget(self.lbl_side_cache)
-        s_in.addWidget(self.lbl_side_state)
+        s_in.addWidget(self.pb_side_cache)
         slay.addWidget(scard)
+
+        # 左下角来源与署名（点击署名跳转公开 GitHub 仓库）
+        self.lbl_github_credit = QLabel(
+            f'来源 GitHub · <a href="{GITHUB_REPO_URL}" '
+            f'style="color:#1668DC; text-decoration:none; font-weight:700;">{GITHUB_AUTHOR}</a>'
+            f' · v{APP_VERSION}'
+        )
+        self.lbl_github_credit.setOpenExternalLinks(True)
+        self.lbl_github_credit.setTextInteractionFlags(Qt.TextBrowserInteraction)
+        self.lbl_github_credit.setCursor(Qt.PointingHandCursor)
+        self.lbl_github_credit.setAlignment(Qt.AlignCenter)
+        self.lbl_github_credit.setStyleSheet("font-size:11px; color:#64748B; padding-top:4px;")
+        self.lbl_github_credit.setToolTip(f"点击打开 GitHub 公开仓库：{GITHUB_REPO_URL}")
+        slay.addWidget(self.lbl_github_credit)
         root.addWidget(sidebar)
 
         # 右侧页面堆栈
@@ -2035,7 +2142,7 @@ class MainWindow(QMainWindow):
         dtop.addStretch()
         ld.addLayout(dtop)
         self.tbl_cams = QTableWidget()
-        _style_table(self.tbl_cams, ["摄像头名称", "MAC / 设备ID", "云存储状态", "在线状态"], stretch_cols=(0, 1))
+        _style_table(self.tbl_cams, ["摄像头名称", "MAC / 设备ID", "所属爱家账号", "云存储状态", "在线状态"], stretch_cols=(0, 1))
         ld.addWidget(self.tbl_cams)
         tabs.addTab(w_d, "摄像头设备列表")
 
@@ -2254,7 +2361,8 @@ class MainWindow(QMainWindow):
                 for i, d in enumerate(devs):
                     cs = "✅ 已开通云存" if d.get("cloud_status") == 1 else "无云存"
                     ol = "在线" if str(d.get("online", d.get("status", ""))) in ("1", "True", "online") else "-"
-                    for c, v in enumerate((d.get("mac_name") or d.get("mac_id"), d.get("mac_id"), cs, ol)):
+                    acc = d.get("_ydkj_account") or self.yk.phone or "-"
+                    for c, v in enumerate((d.get("mac_name") or d.get("mac_id"), d.get("mac_id"), acc, cs, ol)):
                         self.tbl_cams.setItem(i, c, QTableWidgetItem(str(v or "")))
 
             self.bridge.call(_render)
@@ -2264,8 +2372,12 @@ class MainWindow(QMainWindow):
     def _refresh_backup_ui(self):
         st = self.backup.status()
         if self.yk.logged_in():
+            accs = self.yk.list_accounts() if hasattr(self.yk, "list_accounts") else []
             v_left = (self.yk.vss_expire / 1000.0 - time.time()) / 3600.0 if self.yk.vss_expire else 0
-            self.lbl_yk_state.setText(f"✅ 已登录：{self.yk.phone}（VSS 余 {max(0, v_left):.0f}h，自动续期）")
+            if len(accs) > 1:
+                self.lbl_yk_state.setText(f"✅ 已登录 {len(accs)} 个爱家账号（{self.yk.summary_text()}，自动续期）")
+            else:
+                self.lbl_yk_state.setText(f"✅ 已登录：{self.yk.phone}（VSS 余 {max(0, v_left):.0f}h，自动续期）")
             self.lbl_yk_state.setStyleSheet("font-size:12px; color:#15803D; font-weight:600;")
         else:
             self.lbl_yk_state.setText("未登录移动爱家账号")
@@ -2435,17 +2547,54 @@ class MainWindow(QMainWindow):
         menu.exec(tbl.viewport().mapToGlobal(pos))
 
     def _refresh_transfers_ui(self):
-        up_s, down_s = self.board.global_speeds()
-        ms = self.monthly_stats.snapshot()
+        tf = self.board.sample_traffic_tick()
+        sp = tf["speeds"]
+        ms = tf["stats"]
         cinfo = self.transfer.cache_summary()
-        self.lbl_side_speed.setText(f"↑ {fmt_speed(up_s)}   ↓ {fmt_speed(down_s)}")
-        self.lbl_side_cache.setText(f"本地缓存：{cinfo['staged_files']} 个 · {fmt_bytes(cinfo['staged_bytes'])}")
-        self.lbl_xfer_speed.setText(f"实时：↑ {fmt_speed(up_s)}   ↓ {fmt_speed(down_s)}")
+        cfg = self.backup.get_config()
+        cap_gb = max(1, int(cfg.get("cache_max_gb", 10) or 10))
+        staged_b = int(cinfo.get("staged_bytes", 0) or 0)
+        _, tmp_b = self.backup.tmp_usage()
+        pct_cache = int(min(100, (staged_b / float(cap_gb * (1 << 30))) * 100.0))
+
+        # 更新左下角实时流量实况卡片与 60s 波形图
+        self.sparkline.set_history(tf["history"])
+        self.lbl_side_cloud_spd.setText(
+            f"☁ 云盘  ↑ {fmt_speed(sp['cloud_up'])}  ↓ {fmt_speed(sp['cloud_down'])}"
+        )
+        self.lbl_side_cloud_day.setText(
+            f"今日云盘：↑ {fmt_bytes(ms.get('today_up', 0))} · ↓ {fmt_bytes(ms.get('today_down', 0))}"
+        )
+        self.lbl_side_ydkj_spd.setText(f"📹 爱家  ↓ {fmt_speed(sp['ydkj_down'])}")
+        self.lbl_side_ydkj_day.setText(
+            f"今日爱家拉流：{fmt_bytes(ms.get('today_ydkj_down', 0))}"
+        )
+        tmp_hint = f" (+临时 {fmt_bytes(tmp_b)})" if tmp_b >= 10 * 1024 * 1024 else ""
+        self.lbl_side_cache.setText(
+            f"💾 缓存：{cinfo['staged_files']} 个 · {fmt_bytes(staged_b)} / {cap_gb} GB{tmp_hint}"
+        )
+        self.pb_side_cache.setValue(pct_cache)
+        if pct_cache >= 95:
+            c_col = "#DC2626"
+        elif pct_cache >= 80:
+            c_col = "#D97706"
+        else:
+            c_col = "#15803D"
+        self.lbl_side_cache.setStyleSheet(f"font-size:10px; font-weight:600; color:{c_col}; margin-top:2px;")
+        self.pb_side_cache.setStyleSheet(
+            f"QProgressBar {{ background:#E2E8F0; border:none; border-radius:2px; }}"
+            f"QProgressBar::chunk {{ background:{c_col}; border-radius:2px; }}"
+        )
+
+        # 更新「传输任务队列」顶栏分通道实时流量 + 今日/本月汇总
+        self.lbl_xfer_speed.setText(
+            f"实时：☁云盘 ↑{fmt_speed(sp['cloud_up'])} ↓{fmt_speed(sp['cloud_down'])}  |  📹爱家 ↓{fmt_speed(sp['ydkj_down'])}"
+        )
         self.lbl_xfer_stats.setText(
-            f"本月({ms['month']})直传累计：上传 {fmt_bytes(ms['up'])}  ·  下载 {fmt_bytes(ms['down'])}"
+            f"本月({ms['month']})：云盘 ↑{fmt_bytes(ms['up'])} ↓{fmt_bytes(ms['down'])} · 爱家拉流 ↓{fmt_bytes(ms.get('ydkj_down', 0))}"
         )
         self.lbl_xfer_cache.setText(
-            f"🛡 断点续传账本：待传 {cinfo['count']} 个（监控缓存 {cinfo['backup_count']} / 手动 {cinfo['normal_count']} · 占 {fmt_bytes(cinfo['staged_bytes'])}）"
+            f"🛡 断点续传账本：待传 {cinfo['count']} 个（监控缓存 {cinfo['backup_count']} / 手动 {cinfo['normal_count']} · 占 {fmt_bytes(staged_b)} / 上限 {cap_gb} GB）"
         )
 
         st_label = {
@@ -2669,18 +2818,25 @@ class MainWindow(QMainWindow):
 
         self.tbl_accs = QTableWidget()
         _style_table(self.tbl_accs, ["移动云盘账号", "Token 剩余有效期", "通道状态"], stretch_cols=(2,))
-        self.tbl_accs.setFixedHeight(150)
+        self.tbl_accs.setFixedHeight(115)
         clay.addWidget(self.tbl_accs)
 
-        yk_row = QHBoxLayout()
-        self.lbl_acc_yk = QLabel("📱 移动爱家摄像头账号：未登录")
-        self.lbl_acc_yk.setStyleSheet("font-size:13px; font-weight:600; color:#334155;")
-        yk_row.addWidget(self.lbl_acc_yk)
-        yk_row.addStretch()
-        yk_row.addWidget(_btn("🔄 检测并续期爱家", "", self._check_and_refresh_ydkj))
-        yk_row.addWidget(_btn("📱 扫码登录爱家", "primary", self._open_ydkj_qr))
-        yk_row.addWidget(_btn("🌐 网页导入(免扫码)", "soft", self._open_ydkj_web_import))
-        clay.addLayout(yk_row)
+        yk_hdr = QLabel("📱 移动爱家摄像头账号管理（支持多账号，自动聚合设备与去重）")
+        yk_hdr.setStyleSheet("font-size:14px; font-weight:700; color:#0F172A; margin-top:4px;")
+        clay.addWidget(yk_hdr)
+
+        yk_bar = QHBoxLayout()
+        yk_bar.addWidget(_btn("📱 扫码添加爱家账号", "primary", self._open_ydkj_qr))
+        yk_bar.addWidget(_btn("🌐 网页导入(免扫码)", "soft", self._open_ydkj_web_import))
+        yk_bar.addWidget(_btn("🔄 检测并续期全部爱家", "", self._check_and_refresh_ydkj))
+        yk_bar.addWidget(_btn("🗑 移除选中爱家账号", "danger", self._remove_selected_ydkj))
+        yk_bar.addStretch()
+        clay.addLayout(yk_bar)
+
+        self.tbl_yk_accs = QTableWidget()
+        _style_table(self.tbl_yk_accs, ["移动爱家账号", "VSS 有效期", "sdToken 有效期", "设备 / 状态"], stretch_cols=(3,))
+        self.tbl_yk_accs.setFixedHeight(115)
+        clay.addWidget(self.tbl_yk_accs)
         lay.addWidget(card)
 
         # 日志卡片
@@ -2758,6 +2914,25 @@ class MainWindow(QMainWindow):
         self._refresh_accounts_table()
         self._refresh_browser(force=True)
 
+    def _selected_ydkj_phone(self) -> str:
+        rows = sorted({ix.row() for ix in self.tbl_yk_accs.selectedIndexes()})
+        if not rows:
+            return ""
+        it = self.tbl_yk_accs.item(rows[0], 0)
+        return it.text() if it else ""
+
+    def _remove_selected_ydkj(self):
+        ph = self._selected_ydkj_phone()
+        if not ph:
+            QMessageBox.information(self, "提示", "请先选中一个移动爱家账号")
+            return
+        if QMessageBox.question(self, "确认移除", f"确定移除移动爱家账号 {ph}？") != QMessageBox.Yes:
+            return
+        if hasattr(self.yk, "remove_account"):
+            self.yk.remove_account(ph)
+        self._refresh_accounts_table()
+        self._refresh_backup_ui()
+
     def _check_and_refresh_ydkj(self):
         if not self.yk.logged_in():
             QMessageBox.warning(self, "提示", "尚未登录移动爱家账号，请先扫码或网页导入")
@@ -2767,29 +2942,36 @@ class MainWindow(QMainWindow):
             lines = []
             try:
                 devs = self.yk.get_devices(force=True) or []
-                lines.append(f"✅ 接口验证通过：已识别 {len(devs)} 台摄像头（云存 {sum(1 for d in devs if d.get('cloud_status')==1)} 台）")
+                lines.append(
+                    f"✅ 全部爱家账号接口验证通过：共识别 {len(devs)} 台去重摄像头（云存 {sum(1 for d in devs if d.get('cloud_status')==1)} 台）"
+                )
                 self.backup.auth_lost = False
             except Exception as exc:
                 lines.append(f"❌ 设备接口校验失败：{exc}")
             try:
                 r1 = self.yk.refresh_vss_token(min_hours=9999)
-                lines.append("✅ VSS token 已换新并落盘" if r1 else "ℹ VSS token 仍在有效期内（服务端 1008 无需提前换）")
+                lines.append(
+                    f"✅ VSS token 已换新并落盘（{len(r1)} 个账号）" if isinstance(r1, dict) and r1 else "ℹ 所有账号 VSS token 仍在有效期内（服务端 1008 无需提前换）"
+                )
             except Exception as exc:
                 lines.append(f"⚠ VSS 续期异常：{exc}")
             try:
                 r2 = self.yk.refresh_sd_token(min_hours=9999)
-                lines.append("✅ sdToken 已换新并落盘" if r2 else "ℹ sdToken 无需更新")
+                lines.append(
+                    f"✅ sdToken 已换新并落盘（{len(r2)} 个账号）" if isinstance(r2, dict) and r2 else "ℹ 所有账号 sdToken 无需更新"
+                )
             except Exception as exc:
                 lines.append(f"⚠ sdToken 续期异常：{exc}")
             now = time.time()
-            vl = (self.yk.vss_expire / 1000.0 - now) / 3600.0 if self.yk.vss_expire else 0
-            sl = (self.yk.token_expire / 1000.0 - now) / 3600.0 if self.yk.token_expire else 0
-            lines.append(f"当前有效期：VSS 约剩 {max(0, vl):.1f}h · sdToken 约剩 {max(0, sl):.1f}h")
+            for a in (self.yk.list_accounts() if hasattr(self.yk, "list_accounts") else []):
+                vl = (a["vss_expire"] / 1000.0 - now) / 3600.0 if a["vss_expire"] else 0
+                sl = (a["token_expire"] / 1000.0 - now) / 3600.0 if a["token_expire"] else 0
+                lines.append(f"• {a['phone']}：VSS 约剩 {max(0, vl):.1f}h · sdToken 约剩 {max(0, sl):.1f}h")
             self.bridge.call(
                 lambda: (
                     self._refresh_accounts_table(),
                     self._refresh_backup_ui(),
-                    QMessageBox.information(self, "移动爱家登录态检测与续期", "\n".join(lines)),
+                    QMessageBox.information(self, "移动爱家多账号检测与续期", "\n".join(lines)),
                 )
             )
 
@@ -2845,12 +3027,23 @@ class MainWindow(QMainWindow):
             it_st = QTableWidgetItem(st_txt)
             it_st.setForeground(QColor("#15803D"))
             self.tbl_accs.setItem(i, 2, it_st)
-        if self.yk.logged_in():
-            self.lbl_acc_yk.setText(f"📱 移动爱家摄像头账号：{self.yk.phone}（已登录，每15分钟自动保活续期）")
-            self.lbl_acc_yk.setStyleSheet("font-size:13px; font-weight:600; color:#15803D;")
-        else:
-            self.lbl_acc_yk.setText("📱 移动爱家摄像头账号：未登录")
-            self.lbl_acc_yk.setStyleSheet("font-size:13px; font-weight:600; color:#DC2626;")
+        yk_accs = self.yk.list_accounts() if hasattr(self.yk, "list_accounts") else []
+        self.tbl_yk_accs.setRowCount(len(yk_accs))
+        now = time.time()
+        for i, a in enumerate(yk_accs):
+            vl = (a["vss_expire"] / 1000.0 - now) / 3600.0 if a["vss_expire"] else 0
+            sl = (a["token_expire"] / 1000.0 - now) / 3600.0 if a["token_expire"] else 0
+            self.tbl_yk_accs.setItem(i, 0, QTableWidgetItem(a["phone"]))
+            self.tbl_yk_accs.setItem(i, 1, QTableWidgetItem(f"约剩 {max(0, vl):.1f}h" if a["vss_expire"] else "有效"))
+            self.tbl_yk_accs.setItem(i, 2, QTableWidgetItem(f"约剩 {max(0, sl):.1f}h" if a["token_expire"] else "有效"))
+            if a.get("last_error"):
+                st_it = QTableWidgetItem(f"⚠ {a['last_error'][:50]}")
+                st_it.setForeground(QColor("#DC2626"))
+            else:
+                dc = a.get("device_count", 0)
+                st_it = QTableWidgetItem(f"✅ 已登录 · {dc} 台设备（每15分自动续期）" if dc else "✅ 已登录（每15分自动续期）")
+                st_it.setForeground(QColor("#15803D"))
+            self.tbl_yk_accs.setItem(i, 3, st_it)
 
     def _sync_account_combos(self):
         accs = list(self.clients.keys())

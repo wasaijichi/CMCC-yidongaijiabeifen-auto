@@ -599,6 +599,326 @@ class YdkjClient:
     def logged_in(self):
         return bool(self.vss_token and self.sd_token and self.phone)
 
+    def to_dict(self):
+        return {
+            'device_id': self.device_id,
+            'vss_token': self.vss_token,
+            'phone': self.phone,
+            'sd_token': self.sd_token,
+            'refresh_token': self.refresh_token,
+            'token_expire': self.token_expire,
+            'vss_expire': self.vss_expire,
+            'saved_at': int(time.time()),
+        }
+
+    @classmethod
+    def from_dict(cls, st, state_file=None):
+        c = cls(state_file=None)
+        c.state_file = state_file
+        if isinstance(st, dict):
+            c.device_id = st.get('device_id') or str(uuid.uuid4())
+            c.vss_token = st.get('vss_token')
+            c.phone = st.get('phone')
+            c.sd_token = st.get('sd_token')
+            c.refresh_token = st.get('refresh_token')
+            c.vss_expire = int(st.get('vss_expire') or 0)
+            c.token_expire = int(st.get('token_expire') or 0)
+        return c
+
+
+class YdkjAccountPool:
+    """移动爱家多账号管理器（向下兼容单账号 ydkj_state.json，对外提供与 YdkjClient 一致的聚合接口）。
+
+    核心特性：
+    - 支持同时绑定多个移动爱家手机号账号，各自维护独立的 device_id / vss_token / sd_token / refresh_token；
+    - 扫码或网页导入新账号时使用隔离临时客户端，绝不覆盖现有账号状态；同手机号重登自动原地更新；
+    - get_devices() 聚合全部账号设备并按 mac_id 去重（家庭共享设备只归档一次，防重复拉流与缓存膨胀）；
+    - get_playback_channels / create_playback 按 mac_id 自动路由到对应账号；
+    - refresh_vss_token / refresh_sd_token 遍历全部账号自动续期并原子落盘（含 .bak 防损坏）。
+    """
+
+    def __init__(self, state_file=None):
+        self.state_file = state_file
+        self._lock = threading.RLock()
+        self.accounts = {}          # phone -> YdkjClient
+        self.primary = None         # 主账号手机号
+        self._mac_owner = {}        # mac_id -> phone
+        self._account_errors = {}   # phone -> last error string
+        self._load_state()
+
+    # ---------- 持久化（兼容旧版单账号格式） ----------
+    def _load_state(self):
+        if not self.state_file or not os.path.exists(self.state_file):
+            return
+        try:
+            with open(self.state_file, 'r', encoding='utf-8') as f:
+                raw = json.load(f)
+        except Exception:
+            bak = self.state_file + '.bak'
+            if os.path.exists(bak):
+                try:
+                    with open(bak, 'r', encoding='utf-8') as f:
+                        raw = json.load(f)
+                except Exception:
+                    return
+            else:
+                return
+        if not isinstance(raw, dict):
+            return
+        with self._lock:
+            if isinstance(raw.get('accounts'), dict):
+                for ph, st in raw['accounts'].items():
+                    if not isinstance(st, dict):
+                        continue
+                    phone = str(st.get('phone') or ph or '').strip()
+                    if not phone:
+                        continue
+                    c = YdkjClient.from_dict(st, state_file=None)
+                    c.phone = phone
+                    self.accounts[phone] = c
+                prim = str(raw.get('primary') or '').strip()
+                self.primary = prim if prim in self.accounts else next(iter(self.accounts), None)
+            elif raw.get('phone') and raw.get('vss_token'):
+                # 兼容旧版单账号 ydkj_state.json 自动迁移
+                c = YdkjClient.from_dict(raw, state_file=None)
+                phone = str(c.phone).strip()
+                self.accounts[phone] = c
+                self.primary = phone
+
+    def _save_state(self):
+        if not self.state_file:
+            return
+        with self._lock:
+            payload = {
+                'version': 2,
+                'primary': self.primary,
+                'accounts': {ph: c.to_dict() for ph, c in self.accounts.items()},
+                'saved_at': int(time.time()),
+            }
+            d = os.path.dirname(self.state_file)
+            if d and not os.path.exists(d):
+                os.makedirs(d, exist_ok=True)
+            if os.path.exists(self.state_file):
+                try:
+                    with open(self.state_file, 'rb') as rf, open(self.state_file + '.bak', 'wb') as wf:
+                        wf.write(rf.read())
+                except OSError:
+                    pass
+            tmp = self.state_file + '.tmp'
+            with open(tmp, 'w', encoding='utf-8') as f:
+                json.dump(payload, f, ensure_ascii=False, indent=2)
+            os.replace(tmp, self.state_file)
+
+    # ---------- 账号增删查 ----------
+    def create_login_client(self):
+        """创建一个隔离的临时 YdkjClient 供扫码登录，避免扫描过程中覆盖已有账号。"""
+        return YdkjClient(state_file=None)
+
+    def add_or_update_client(self, client):
+        with self._lock:
+            phone = str(getattr(client, 'phone', '') or '').strip()
+            if not phone:
+                raise RuntimeError('移动爱家账号手机号为空')
+            client.state_file = None
+            self.accounts[phone] = client
+            if not self.primary or self.primary not in self.accounts:
+                self.primary = phone
+            self._account_errors.pop(phone, None)
+            self._save_state()
+            return phone
+
+    def remove_account(self, phone):
+        phone = str(phone or '').strip()
+        with self._lock:
+            if phone not in self.accounts:
+                return False
+            self.accounts.pop(phone, None)
+            self._account_errors.pop(phone, None)
+            for mac in [m for m, owner in self._mac_owner.items() if owner == phone]:
+                self._mac_owner.pop(mac, None)
+            if self.primary == phone:
+                self.primary = next(iter(self.accounts), None)
+            self._save_state()
+            return True
+
+    def get_client(self, phone=None):
+        with self._lock:
+            if phone and phone in self.accounts:
+                return self.accounts[phone]
+            if self.primary and self.primary in self.accounts:
+                return self.accounts[self.primary]
+            for c in self.accounts.values():
+                if c.logged_in():
+                    return c
+            return next(iter(self.accounts.values()), None)
+
+    def list_accounts(self):
+        with self._lock:
+            order = []
+            if self.primary and self.primary in self.accounts:
+                order.append(self.primary)
+            for ph in self.accounts:
+                if ph not in order:
+                    order.append(ph)
+            out = []
+            for ph in order:
+                c = self.accounts[ph]
+                out.append({
+                    'phone': ph,
+                    'logged_in': c.logged_in(),
+                    'vss_expire': int(c.vss_expire or 0),
+                    'token_expire': int(c.token_expire or 0),
+                    'has_refresh_token': bool(c.refresh_token),
+                    'device_count': len(c._devices or []),
+                    'last_error': self._account_errors.get(ph, ''),
+                    'is_primary': (ph == self.primary),
+                })
+            return out
+
+    def account_count(self):
+        with self._lock:
+            return sum(1 for c in self.accounts.values() if c.logged_in())
+
+    def summary_text(self):
+        with self._lock:
+            phones = [ph for ph, c in self.accounts.items() if c.logged_in()]
+        if not phones:
+            return '未登录'
+        if len(phones) == 1:
+            return phones[0]
+        return f'{phones[0]} 等 {len(phones)} 个账号'
+
+    @property
+    def phone(self):
+        c = self.get_client()
+        return c.phone if c else None
+
+    @property
+    def vss_expire(self):
+        c = self.get_client()
+        return int(c.vss_expire or 0) if c else 0
+
+    @property
+    def token_expire(self):
+        c = self.get_client()
+        return int(c.token_expire or 0) if c else 0
+
+    def logged_in(self):
+        with self._lock:
+            return any(c.logged_in() for c in self.accounts.values())
+
+    # ---------- 网页导入 & 扫码辅助 ----------
+    def apply_web_tokens(self, vss_token, sd_token=None, phone=None):
+        with self._lock:
+            ph = str(phone or '').strip()
+            if ph and ph in self.accounts:
+                c = self.accounts[ph]
+            else:
+                c = YdkjClient(state_file=None)
+            res = c.apply_web_tokens(vss_token, sd_token=sd_token, phone=ph or None)
+            real_phone = str(c.phone or ph or f'web_{int(time.time())}').strip()
+            c.phone = real_phone
+            self.add_or_update_client(c)
+            res['phone'] = real_phone
+            return res
+
+    # ---------- 批量续期 ----------
+    def refresh_vss_token(self, min_hours=6):
+        with self._lock:
+            items = [(ph, c) for ph, c in self.accounts.items() if c.logged_in()]
+        renewed = {}
+        for ph, c in items:
+            try:
+                r = c.refresh_vss_token(min_hours=min_hours)
+                if r:
+                    renewed[ph] = r
+            except Exception as e:
+                with self._lock:
+                    self._account_errors[ph] = f'VSS续期异常: {str(e)[:100]}'
+        if renewed:
+            self._save_state()
+            return renewed
+        return None
+
+    def refresh_sd_token(self, min_hours=48):
+        with self._lock:
+            items = [(ph, c) for ph, c in self.accounts.items() if c.logged_in()]
+        renewed = {}
+        for ph, c in items:
+            try:
+                r = c.refresh_sd_token(min_hours=min_hours)
+                if r:
+                    renewed[ph] = r
+            except Exception as e:
+                with self._lock:
+                    self._account_errors[ph] = f'sdToken续期异常: {str(e)[:100]}'
+        if renewed:
+            self._save_state()
+            return renewed
+        return None
+
+    # ---------- 聚合设备列表 & 按 mac 路由 ----------
+    def get_devices(self, force=False):
+        with self._lock:
+            items = [(ph, c) for ph, c in self.accounts.items() if c.logged_in()]
+        if not items:
+            raise RuntimeError('未登录')
+        merged = []
+        seen_macs = set()
+        errors = []
+        for ph, c in items:
+            try:
+                devs = c.get_devices(force=force) or []
+                with self._lock:
+                    self._account_errors.pop(ph, None)
+                for d in devs:
+                    if not isinstance(d, dict):
+                        continue
+                    mac = d.get('mac_id')
+                    if not mac or mac in seen_macs:
+                        continue
+                    seen_macs.add(mac)
+                    item = dict(d)
+                    item['_ydkj_account'] = ph
+                    merged.append(item)
+                    with self._lock:
+                        self._mac_owner[mac] = ph
+            except Exception as e:
+                err_s = str(e)
+                errors.append(f'{ph}: {err_s}')
+                with self._lock:
+                    self._account_errors[ph] = err_s[:160]
+        if not merged and errors and len(errors) == len(items):
+            raise RuntimeError(' | '.join(errors))
+        return merged
+
+    def _client_for_mac(self, mac_id):
+        with self._lock:
+            owner = self._mac_owner.get(mac_id)
+            if owner and owner in self.accounts and self.accounts[owner].logged_in():
+                return self.accounts[owner]
+        # 尚未建立路由时先刷新一次设备列表
+        try:
+            self.get_devices(force=False)
+            with self._lock:
+                owner = self._mac_owner.get(mac_id)
+                if owner and owner in self.accounts and self.accounts[owner].logged_in():
+                    return self.accounts[owner]
+        except Exception:
+            pass
+        c = self.get_client()
+        if not c or not c.logged_in():
+            raise RuntimeError('未登录移动爱家账号')
+        return c
+
+    def get_playback_channels(self, mac_id, start, end):
+        c = self._client_for_mac(mac_id)
+        return c.get_playback_channels(mac_id, start, end)
+
+    def create_playback(self, mac_id, start, end):
+        c = self._client_for_mac(mac_id)
+        return c.create_playback(mac_id, start, end)
+
 
 if __name__ == '__main__':
     import sys

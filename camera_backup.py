@@ -399,6 +399,8 @@ class CameraBackupManager:
         self._q_seq = 0
         self.queued: set[str] = set()
         self.active: dict[int, dict] = {}
+        self._inflight_reserve: dict[int, int] = {}  # worker_idx -> 预留字节数，防并发超发突破缓存上限
+        self._dup_mac_suffixes: dict[str, str] = {}  # 多账号同名摄像头自动消歧后缀
         self._wlock = threading.Lock()
         self._workers: dict[int, threading.Thread] = {}
         self._worker_stop: set[int] = set()
@@ -434,10 +436,15 @@ class CameraBackupManager:
         self._day_warn_ts = 0.0
         self._day_next_try = 0.0
         self._last_repair = 0.0
-        # 绑定崩溃恢复后的回写回调与定时上传窗口门禁
+        # 绑定崩溃恢复后的回写回调、已归档查询与定时上传窗口门禁
         if self.transfer.on_backup_recovered_done is None:
             self.transfer.on_backup_recovered_done = self.mark_recovered_upload_done
+        self.transfer.is_backup_done = self.is_job_done
         self.transfer.backup_upload_gate = self.check_backup_upload_allowed
+
+    def is_job_done(self, job_key: str) -> bool:
+        with self.lock:
+            return bool(job_key and job_key in (self.state.get("done") or {}))
 
     def check_backup_upload_allowed(self, now_hour: Optional[int] = None) -> tuple[bool, str]:
         """判断当前是否允许后台上传监控缓存（支持定时窗口 + 缓存紧急放行阀）。"""
@@ -705,6 +712,26 @@ class CameraBackupManager:
             "mode": "direct",
         }
 
+    def _refresh_name_disambig(self, devs: list[dict]):
+        """多账号/多设备同名摄像头自动消歧：若两台不同 MAC 叫同一个名字（如都叫“客厅”），自动附加后4位MAC。"""
+        by_name: dict[str, list[str]] = {}
+        for d in devs or []:
+            mac = str(d.get("mac_id") or "").strip()
+            if not mac:
+                continue
+            raw_nm = (self.names() or {}).get(mac) or d.get("mac_name") or mac[-8:]
+            sn = _safe_name(raw_nm, fallback=mac[-6:])
+            by_name.setdefault(sn, [])
+            if mac not in by_name[sn]:
+                by_name[sn].append(mac)
+        dup_map: dict[str, str] = {}
+        for sn, macs in by_name.items():
+            if len(macs) > 1:
+                for m in macs:
+                    dup_map[m] = _safe_name(m[-4:], "dev")
+        with self.lock:
+            self._dup_mac_suffixes = dup_map
+
     def device_name(self, mac: str, dev: Optional[dict] = None) -> str:
         try:
             nm = (self.names() or {}).get(mac)
@@ -714,7 +741,12 @@ class CameraBackupManager:
             nm = dev.get("mac_name")
         if not nm:
             nm = (mac or "")[-8:]
-        return _safe_name(nm, fallback=(mac or "dev")[-6:])
+        base = _safe_name(nm, fallback=(mac or "dev")[-6:])
+        with self.lock:
+            suf = self._dup_mac_suffixes.get(mac)
+        if suf and not base.endswith(f"_{suf}"):
+            return f"{base}_{suf}"
+        return base
 
     def set_paused(self, flag: bool) -> dict:
         flag = bool(flag)
@@ -892,20 +924,51 @@ class CameraBackupManager:
         """兼容接口：只有 100% 覆盖（无 >=2 秒空洞）才判定已覆盖。"""
         return len(self._uncovered_intervals(mac, a, b, cache, min_gap_sec=2)) == 0
 
-    def _disk_guard(self) -> tuple[bool, str]:
-        try:
-            free = shutil.disk_usage(self.tmp_dir).free / float(1 << 30)
-        except OSError:
-            return True, ""
+    def _disk_guard(self, extra_reserve_bytes: int = 0) -> tuple[bool, str]:
+        """全链路防缓存爆炸硬熔断守卫：
+        1. 同时核查拉流临时目录(tmp_dir)与待传缓存池(pending_uploads)所在磁盘剩余空间 >= min_free_gb；
+        2. 核查拉流临时目录 archive_tmp 实时占用 <= tmp_max_gb（超限时先自动清理孤儿临时文件）；
+        3. 核查 pending_uploads 已落盘字节 + 全部活跃拉流在途预留字节 <= cache_max_gb，杜绝并发超发。
+        """
         need = int(self.cfg.get("min_free_gb", 5))
-        if free < need:
-            return False, f"本地磁盘剩余 {free:.1f} GB，低于最小保护阈值 {need} GB，已暂停拉流下载"
+        check_dirs = [self.tmp_dir]
+        staging_dir = getattr(self.transfer, "staging_dir", "")
+        if staging_dir and os.path.abspath(staging_dir) != os.path.abspath(self.tmp_dir):
+            check_dirs.append(staging_dir)
+        for d in check_dirs:
+            try:
+                os.makedirs(d, exist_ok=True)
+                free = shutil.disk_usage(d).free / float(1 << 30)
+                if free < need:
+                    return False, f"本地磁盘剩余 {free:.1f} GB（{d}），低于最小保护阈值 {need} GB，已暂停拉流下载"
+            except OSError:
+                continue
+
+        tmp_cap_gb = float(self.cfg.get("tmp_max_gb", 5) or 5)
+        if tmp_cap_gb > 0:
+            _, tmp_bytes = self.tmp_usage()
+            if tmp_bytes >= tmp_cap_gb * (1 << 30):
+                self.cleanup_tmp(force=False)
+                _, tmp_bytes = self.tmp_usage()
+                if tmp_bytes >= tmp_cap_gb * (1 << 30):
+                    return (
+                        False,
+                        f"拉流临时目录已达 {tmp_bytes / float(1 << 30):.1f} GB / 上限 {tmp_cap_gb:.0f} GB，等待转封装释放",
+                    )
+
         cache_cap = int(self.cfg.get("cache_max_gb", 10) or 10)
         if cache_cap > 0:
             cinfo = self.transfer.cache_summary()
-            used_gb = cinfo.get("staged_bytes", 0) / float(1 << 30)
-            if used_gb >= cache_cap:
-                return False, f"本地待上传缓存池已达 {used_gb:.1f} GB / 上限 {cache_cap} GB，等待直传释放空间"
+            staged = int(cinfo.get("staged_bytes", 0) or 0)
+            with self.lock:
+                reserved = sum(self._inflight_reserve.values())
+            projected_gb = (staged + reserved + max(0, int(extra_reserve_bytes))) / float(1 << 30)
+            if projected_gb >= cache_cap:
+                used_gb = staged / float(1 << 30)
+                return (
+                    False,
+                    f"本地待上传缓存池已达 {used_gb:.1f} GB（含在途预留 {projected_gb:.1f} GB / 上限 {cache_cap} GB），等待直传释放空间",
+                )
         return True, ""
 
     @staticmethod
@@ -993,6 +1056,7 @@ class CameraBackupManager:
 
             try:
                 devs = self.yk.get_devices(force=True) or []
+                self._refresh_name_disambig(devs)
             except Exception as exc:
                 self.last_error = f"获取摄像头设备列表失败: {str(exc)[:120]}"
                 return {"ok": False, "msg": self.last_error}
@@ -1116,6 +1180,7 @@ class CameraBackupManager:
         bps, per_bps, src_label = self._bitrate_estimate()
         only = set(macs or self.cfg.get("devices") or [])
         devs = self.yk.get_devices(force=True) or []
+        self._refresh_name_disambig(devs)
         slice_sec = max(60, int(self.cfg.get("slice_min", 30)) * 60)
         rows = []
         tot_dur = tot_bytes = tot_slices = tot_missing = miss_bytes = 0
@@ -1215,6 +1280,7 @@ class CameraBackupManager:
 
         only = set(macs or self.cfg.get("devices") or [])
         devs = self.yk.get_devices(force=True) or []
+        self._refresh_name_disambig(devs)
         slice_sec = max(60, int(self.cfg.get("slice_min", 30)) * 60)
         pending = []
         skipped = segs = 0
@@ -1280,6 +1346,7 @@ class CameraBackupManager:
         day0, day1 = self._day_range(date_str)
         only = set(macs or self.cfg.get("devices") or [])
         devs = self.yk.get_devices(force=True) or []
+        self._refresh_name_disambig(devs)
         slice_sec = max(60, int(self.cfg.get("slice_min", 30)) * 60)
         queued = skipped = segs = 0
         pending = []
@@ -1566,7 +1633,24 @@ class CameraBackupManager:
         last_progress = time.time()
         last_us = -1
         last_sz = 0
+        last_reported_sz = 0
+        last_disk_chk = time.time()
         deadline = time.time() + min(dur * (8 if job.get("slow") else 4) + 300, 3 * 3600)
+
+        def _report_ydkj_delta():
+            nonlocal last_reported_sz
+            try:
+                if os.path.exists(ts_path):
+                    cur_sz = os.path.getsize(ts_path)
+                    if cur_sz > last_reported_sz:
+                        delta = cur_sz - last_reported_sz
+                        last_reported_sz = cur_sz
+                        self.transfer.board.record_ydkj_down(delta)
+                        with self.lock:
+                            if idx in self.active:
+                                self.active[idx]["bytes"] = cur_sz
+            except OSError:
+                pass
 
         def _read_err():
             for line in iter(proc.stderr.readline, b""):
@@ -1610,19 +1694,35 @@ class CameraBackupManager:
                         except Exception:
                             pass
                     elif line == "progress=end":
+                        _report_ydkj_delta()
                         break
+                _report_ydkj_delta()
                 if self._stop or self.cfg.get("paused") or (not self.cfg.get("enabled") and not job.get("force")):
                     proc.kill()
                     raise RuntimeError("已暂停")
-                if time.time() - last_progress > 180:
+                # 拉流中途每 5 秒紧急核查磁盘余量，杜绝异常码率或并发写爆磁盘
+                now_t = time.time()
+                if now_t - last_disk_chk >= 5.0:
+                    last_disk_chk = now_t
+                    try:
+                        need_min = max(1.0, float(self.cfg.get("min_free_gb", 5) or 5) * 0.5)
+                        free_now = shutil.disk_usage(self.tmp_dir).free / float(1 << 30)
+                        if free_now < need_min:
+                            proc.kill()
+                            raise RuntimeError(
+                                f"磁盘空间不足({free_now:.1f}GB < 紧急底线{need_min:.1f}GB)，已紧急中止拉流"
+                            )
+                    except OSError:
+                        pass
+                if now_t - last_progress > 180:
                     sz = os.path.getsize(ts_path) if os.path.exists(ts_path) else 0
                     if sz > last_sz + 65536:
                         last_sz = sz
-                        last_progress = time.time()
-                if time.time() > deadline or time.time() - last_progress > 180:
+                        last_progress = now_t
+                if now_t > deadline or now_t - last_progress > 180:
                     proc.kill()
                     raise RuntimeError(
-                        "拉流卡住(180s 无新数据)" if time.time() - last_progress > 180 else "拉流超过总时限"
+                        "拉流卡住(180s 无新数据)" if now_t - last_progress > 180 else "拉流超过总时限"
                     )
         finally:
             try:
@@ -1632,6 +1732,7 @@ class CameraBackupManager:
                     proc.kill()
                 except Exception:
                     pass
+            _report_ydkj_delta()
             t_err.join(timeout=3)
 
         if not os.path.exists(ts_path) or os.path.getsize(ts_path) < 32 * 1024:
@@ -1818,36 +1919,36 @@ class CameraBackupManager:
                 best_mp4 = mp4_path
                 for attempt_i in range(2):
                     self.log(f"[backup] 检测到片段可能被CDN截断({best_dur:.0f}s/{b - a}s)，自动补拉第 {attempt_i + 1}/2 次以确保不缺秒")
+                    ts2 = mp4_2 = None
                     try:
                         ts2, _ = self._download(job, idx)
                         mp4_2 = ts2[:-3] + f"_r{attempt_i + 1}.mp4"
                         self._remux_mp4(ts2, mp4_2)
-                        try:
-                            if os.path.exists(ts2):
-                                os.remove(ts2)
-                        except OSError:
-                            pass
                         _, _, dur2 = self._probe_video_codec(mp4_2)
                         if dur2 > best_dur:
-                            try:
-                                if os.path.exists(best_mp4):
-                                    os.remove(best_mp4)
-                            except OSError:
-                                pass
+                            old_best = best_mp4
                             best_mp4 = mp4_2
+                            mp4_path = best_mp4
                             best_dur = dur2
-                        else:
-                            try:
-                                if os.path.exists(mp4_2):
-                                    os.remove(mp4_2)
-                            except OSError:
-                                pass
+                            mp4_2 = None
+                            if old_best and os.path.exists(old_best):
+                                try:
+                                    os.remove(old_best)
+                                except OSError:
+                                    pass
                         ok2, part2 = self._judge_duration(best_dur, b - a)
                         if ok2 and not part2:
                             partial = False
                             break
                     except Exception:
                         break
+                    finally:
+                        for tmp_p in (ts2, mp4_2):
+                            if tmp_p and tmp_p != best_mp4 and os.path.exists(tmp_p):
+                                try:
+                                    os.remove(tmp_p)
+                                except OSError:
+                                    pass
                 mp4_path = best_mp4
                 _dur = best_dur
             size = os.path.getsize(mp4_path)
@@ -1954,6 +2055,7 @@ class CameraBackupManager:
         finally:
             with self.lock:
                 self.active.pop(idx, None)
+                self._inflight_reserve.pop(idx, None)
                 self.queued.discard(key)
             # 注意：绝不删除 staged_path！它归 pending_uploads/ 续传缓存托管，崩溃/重开可直接续传
             for p in (ts_path, mp4_path):
@@ -2199,21 +2301,32 @@ class CameraBackupManager:
         return n, total
 
     def cleanup_tmp(self, force: bool = False) -> dict:
-        keep = int(self.cfg.get("keep_local_hours", 24)) * 3600
+        """清理拉流临时目录孤儿 .ts/.mp4/.bin：
+        - 跳过当前正在活跃拉流/转封装的切片文件；
+        - 非活跃的孤儿临时文件超过 30 分钟即清理（force=True 时立刻清理），防止异常崩溃导致临时目录膨胀。
+        """
+        orphan_ttl = 1800  # 30 分钟（活跃任务文件受保护不删）
         now = time.time()
         n = freed = 0
         files = []
+        with self.lock:
+            active_prefixes = {
+                f"{_safe_name(v.get('mac', ''), 'dev')}_{v.get('start')}_{v.get('end')}"
+                for v in self.active.values()
+            }
         try:
             for fn in os.listdir(self.tmp_dir):
                 p = os.path.join(self.tmp_dir, fn)
                 if not os.path.isfile(p):
                     continue
+                if any(fn.startswith(pref) for pref in active_prefixes if pref):
+                    continue
                 st = os.stat(p)
                 age = now - st.st_mtime
-                if age < 600:
+                if not force and age < 300:
                     files.append((st.st_mtime, st.st_size, p))
                     continue
-                if force or age > keep:
+                if force or age > orphan_ttl:
                     os.remove(p)
                     n += 1
                     freed += st.st_size
@@ -2227,7 +2340,7 @@ class CameraBackupManager:
             for mt, sz, p in sorted(files):
                 if total <= cap:
                     break
-                if now - mt < 600:
+                if now - mt < 180:
                     continue
                 try:
                     os.remove(p)
@@ -2430,16 +2543,28 @@ class CameraBackupManager:
                 self.q.task_done()
                 time.sleep(2)
                 continue
-            if not self._disk_guard()[0]:
+            # 原子预留本次切片的估算空间，避免多个拉流线程同时放行突破 cache_max_gb 上限
+            est_sec = max(1, int(job.get("end") or 0) - int(job.get("start") or 0))
+            bps_est, per_bps, _src = self._bitrate_estimate()
+            cam_bps = per_bps.get(job.get("mac") or "", bps_est)
+            reserve_b = max(32 << 20, min(600 << 20, int(est_sec * cam_bps)))
+            with self.lock:
+                ok_disk, disk_msg = self._disk_guard(extra_reserve_bytes=reserve_b)
+                if ok_disk:
+                    self._inflight_reserve[idx] = reserve_b
+            if not ok_disk:
+                self.last_error = disk_msg
                 self._put_job(job)
                 self.q.task_done()
-                time.sleep(30)
+                time.sleep(20)
                 continue
             try:
                 self._run_job(job, idx)
             except Exception as exc:
                 self.log(f"[backup] worker err: {exc}")
             finally:
+                with self.lock:
+                    self._inflight_reserve.pop(idx, None)
                 try:
                     self.q.task_done()
                 except Exception:

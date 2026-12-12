@@ -460,12 +460,28 @@ class DirectDownloadJournal:
 
 
 class MonthlyStats:
-    """月度累计直传上传/下载字节统计（跨月自动归零）。"""
+    """分通道实时累计流量统计（月度/今日持久化 + 本次运行内存统计，跨日/跨月自动归零）。
+
+    通道划分：
+    - 移动云盘直传上行：up / cloud_up（监控直传 + 手动上传）
+    - 移动云盘直传下行：down / cloud_down（云盘文件下载）
+    - 移动爱家拉流下行：ydkj_down（摄像头 HLS 云回放拉流）
+    """
 
     def __init__(self, path: str):
         self.path = path
         self._lock = threading.Lock()
-        self._data = {"month": time.strftime("%Y-%m"), "up": 0, "down": 0}
+        self._data = {
+            "month": time.strftime("%Y-%m"),
+            "up": 0,
+            "down": 0,
+            "ydkj_down": 0,
+            "day": time.strftime("%Y-%m-%d"),
+            "today_up": 0,
+            "today_down": 0,
+            "today_ydkj_down": 0,
+        }
+        self._session = {"up": 0, "down": 0, "ydkj_down": 0}
         self._last_save = 0.0
         self._load()
 
@@ -473,27 +489,50 @@ class MonthlyStats:
         try:
             with open(self.path, "r", encoding="utf-8") as f:
                 d = json.load(f)
-            if isinstance(d, dict) and d.get("month") == time.strftime("%Y-%m"):
-                self._data = {
-                    "month": d["month"],
-                    "up": int(d.get("up") or 0),
-                    "down": int(d.get("down") or 0),
-                }
+            if not isinstance(d, dict):
+                return
+            cur_m = time.strftime("%Y-%m")
+            cur_d = time.strftime("%Y-%m-%d")
+            if d.get("month") == cur_m:
+                self._data["up"] = int(d.get("up") or 0)
+                self._data["down"] = int(d.get("down") or 0)
+                self._data["ydkj_down"] = int(d.get("ydkj_down") or 0)
+            if d.get("day") == cur_d:
+                self._data["today_up"] = int(d.get("today_up") or 0)
+                self._data["today_down"] = int(d.get("today_down") or 0)
+                self._data["today_ydkj_down"] = int(d.get("today_ydkj_down") or 0)
         except Exception:
             pass
 
     def _rollover_locked(self):
-        cur = time.strftime("%Y-%m")
-        if self._data.get("month") != cur:
-            self._data = {"month": cur, "up": 0, "down": 0}
+        cur_m = time.strftime("%Y-%m")
+        if self._data.get("month") != cur_m:
+            self._data["month"] = cur_m
+            self._data["up"] = 0
+            self._data["down"] = 0
+            self._data["ydkj_down"] = 0
+        cur_d = time.strftime("%Y-%m-%d")
+        if self._data.get("day") != cur_d:
+            self._data["day"] = cur_d
+            self._data["today_up"] = 0
+            self._data["today_down"] = 0
+            self._data["today_ydkj_down"] = 0
 
     def add(self, direction: str, nbytes: int, force_save: bool = False):
         if nbytes <= 0:
             return
+        nb = int(nbytes)
         with self._lock:
             self._rollover_locked()
-            key = "up" if direction == "上传" else "down"
-            self._data[key] = int(self._data.get(key, 0)) + int(nbytes)
+            if direction == "上传":
+                mkey, dkey, skey = "up", "today_up", "up"
+            elif direction == "爱家拉流":
+                mkey, dkey, skey = "ydkj_down", "today_ydkj_down", "ydkj_down"
+            else:
+                mkey, dkey, skey = "down", "today_down", "down"
+            self._data[mkey] = int(self._data.get(mkey, 0)) + nb
+            self._data[dkey] = int(self._data.get(dkey, 0)) + nb
+            self._session[skey] = int(self._session.get(skey, 0)) + nb
             now = time.time()
             if force_save or now - self._last_save >= 5.0:
                 self._save_locked()
@@ -516,11 +555,15 @@ class MonthlyStats:
     def snapshot(self) -> dict:
         with self._lock:
             self._rollover_locked()
-            return dict(self._data)
+            out = dict(self._data)
+            out["session_up"] = self._session["up"]
+            out["session_down"] = self._session["down"]
+            out["session_ydkj_down"] = self._session["ydkj_down"]
+            return out
 
 
 class TransferBoard:
-    """统一双通道传输看板（手动上传/下载 normal + 监控自动备份 backup）。"""
+    """统一双通道传输看板（手动上传/下载 normal + 监控自动备份 backup + 移动爱家拉流实时流量）。"""
 
     def __init__(self, stats: MonthlyStats):
         self.stats = stats
@@ -529,6 +572,9 @@ class TransferBoard:
         self._tasks: dict[int, dict] = {}
         self._samples_up: deque[tuple[float, int]] = deque()
         self._samples_down: deque[tuple[float, int]] = deque()
+        self._samples_ydkj_down: deque[tuple[float, int]] = deque()
+        # 最近 60 秒滚动流量历史：(cloud_up_bps, cloud_down_bps, ydkj_down_bps)
+        self._history: deque[tuple[float, float, float]] = deque([(0.0, 0.0, 0.0)] * 60, maxlen=60)
 
     def begin(
         self,
@@ -706,7 +752,21 @@ class TransferBoard:
                 self._tasks.pop(tid, None)
             return len(drop)
 
-    def global_speeds(self) -> tuple[float, float]:
+    def record_ydkj_down(self, nbytes: int):
+        """上报移动爱家摄像头拉流（ffmpeg HLS 下载）实时下行字节数。"""
+        if nbytes <= 0:
+            return
+        nb = int(nbytes)
+        now = time.time()
+        cutoff = now - SPEED_WINDOW
+        with self._lock:
+            self._samples_ydkj_down.append((now, nb))
+            while self._samples_ydkj_down and self._samples_ydkj_down[0][0] < cutoff:
+                self._samples_ydkj_down.popleft()
+        self.stats.add("爱家拉流", nb)
+
+    def channel_speeds(self) -> dict:
+        """返回分通道实时速度（字节/秒）：移动云盘上行/下行 + 移动爱家拉流下行。"""
         now = time.time()
         cutoff = now - SPEED_WINDOW
         with self._lock:
@@ -714,9 +774,37 @@ class TransferBoard:
                 self._samples_up.popleft()
             while self._samples_down and self._samples_down[0][0] < cutoff:
                 self._samples_down.popleft()
+            while self._samples_ydkj_down and self._samples_ydkj_down[0][0] < cutoff:
+                self._samples_ydkj_down.popleft()
             up_b = sum(b for _, b in self._samples_up)
             down_b = sum(b for _, b in self._samples_down)
-        return up_b / SPEED_WINDOW, down_b / SPEED_WINDOW
+            ydkj_b = sum(b for _, b in self._samples_ydkj_down)
+        cu = up_b / SPEED_WINDOW
+        cd = down_b / SPEED_WINDOW
+        yd = ydkj_b / SPEED_WINDOW
+        return {
+            "cloud_up": cu,
+            "cloud_down": cd,
+            "ydkj_down": yd,
+            "total_up": cu,
+            "total_down": cd + yd,
+        }
+
+    def sample_traffic_tick(self) -> dict:
+        """每秒采样一次并写入 60s 滚动波形历史，返回完整实时流量实况快照。"""
+        sp = self.channel_speeds()
+        with self._lock:
+            self._history.append((sp["cloud_up"], sp["cloud_down"], sp["ydkj_down"]))
+            hist = list(self._history)
+        return {
+            "speeds": sp,
+            "stats": self.stats.snapshot(),
+            "history": hist,
+        }
+
+    def global_speeds(self) -> tuple[float, float]:
+        sp = self.channel_speeds()
+        return sp["cloud_up"], sp["cloud_down"]
 
     def snapshot(self, scope: Optional[str] = None) -> list[dict]:
         now = time.time()
@@ -802,9 +890,11 @@ class DirectTransferEngine:
         self._failed_jobs: dict[int, dict] = {}
         self._scheduled_backup_jobs: deque[dict] = deque()
         self._retry_backup_jobs: list[tuple[float, dict]] = []  # (next_retry_ts, job)
+        self._deferred_deletes: set[str] = set()  # 偶发文件锁占用时延后自动补删，防缓存堆积
         self._jobs_lock = threading.RLock()
         self._active_jkeys: set[str] = set()
         self.backup_upload_gate: Optional[Callable[[], tuple[bool, str]]] = None
+        self.is_backup_done: Optional[Callable[[str], bool]] = None
         self._force_backup_upload = False
         self._stop = False
         self._workers: list[threading.Thread] = []
@@ -878,19 +968,35 @@ class DirectTransferEngine:
         known_locals = {os.path.abspath(t.get("local_path") or "") for t in self.journal.pending_tasks()}
         adopted = 0
         try:
+            now_ts = time.time()
             for fn in sorted(os.listdir(self.staging_dir)):
                 fp = os.path.abspath(os.path.join(self.staging_dir, fn))
                 if not os.path.isfile(fp) or fp in known_locals:
                     continue
+                sz = os.path.getsize(fp)
                 m = self._ORPHAN_RE.match(fn)
                 if not m:
+                    # 超过 1 小时且不在账本中的非合法残留临时文件，直接清理防缓存堆积
+                    try:
+                        if now_ts - os.path.getmtime(fp) > 3600:
+                            self._safe_remove(fp)
+                    except OSError:
+                        pass
+                    continue
+                if sz < 32 * 1024:
+                    # 小于 32KB 的损坏残片直接丢弃，防止永久卡死缓存
+                    self._safe_remove(fp)
+                    continue
+                job_key = f"{m.group('mac')}|{m.group('a')}|{m.group('b')}"
+                if self.is_backup_done and self.is_backup_done(job_key):
+                    # 已落云记账（仅因上次删文件瞬间锁冲突残留），直接删除不重复上传
+                    self._safe_remove(fp)
                     continue
                 dev = m.group("dev")
                 day = m.group("day")
                 cname = f"{m.group('span_name')}.mp4"
                 cdir = f"{_norm_cloud_path(default_cloud_root)}/{dev}/{day}"
                 cpath = f"{cdir}/{cname}"
-                sz = os.path.getsize(fp)
                 jkey = self.journal.make_key("", cpath, fp)
                 self.journal.register_intent(
                     key=jkey,
@@ -903,7 +1009,7 @@ class DirectTransferEngine:
                     overwrite_mode="skip_if_larger",
                     delete_local_on_success=True,
                     backup_meta={
-                        "job_key": f"{m.group('mac')}|{m.group('a')}|{m.group('b')}",
+                        "job_key": job_key,
                         "mac": m.group("mac"),
                         "start": int(m.group("a")),
                         "end": int(m.group("b")),
@@ -1270,13 +1376,33 @@ class DirectTransferEngine:
             self.board.finish(tid, False, str(exc))
             raise
 
-    @staticmethod
-    def _safe_remove(path: str):
+    def _safe_remove(self, path: str):
+        if not path:
+            return
         try:
-            if path and os.path.isfile(path):
+            if os.path.isfile(path):
                 os.remove(path)
+            with self._jobs_lock:
+                self._deferred_deletes.discard(path)
         except OSError:
-            pass
+            # Windows 杀毒软件短暂占用句柄时记入延迟清理队列，后台自动补删防缓存堆积
+            if os.path.isfile(path):
+                with self._jobs_lock:
+                    self._deferred_deletes.add(path)
+
+    def _flush_deferred_deletes(self):
+        with self._jobs_lock:
+            if not self._deferred_deletes:
+                return
+            paths = list(self._deferred_deletes)
+        for p in paths:
+            try:
+                if os.path.isfile(p):
+                    os.remove(p)
+                with self._jobs_lock:
+                    self._deferred_deletes.discard(p)
+            except OSError:
+                pass
 
     def _put_parts(
         self,
@@ -1830,7 +1956,8 @@ class DirectTransferEngine:
             return True, ""
 
     def _pump_due_retries(self):
-        """自动把到达退避时间的失败监控直传任务重新放回队列（断网恢复后全自动补传）。"""
+        """自动把到达退避时间的失败监控直传任务重新放回队列，同时清理延迟删除的缓存文件。"""
+        self._flush_deferred_deletes()
         now = time.time()
         due = []
         with self._jobs_lock:
