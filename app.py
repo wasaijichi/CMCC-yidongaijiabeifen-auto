@@ -36,6 +36,7 @@ from PySide6.QtWidgets import (
     QFormLayout,
     QFrame,
     QGraphicsDropShadowEffect,
+    QGroupBox,
     QHBoxLayout,
     QHeaderView,
     QInputDialog,
@@ -942,79 +943,173 @@ class YdkjQrDialog(QDialog):
 # ---------- 弹窗 3：监控备份与缓存策略设置 ----------
 
 class BackupSettingsDialog(QDialog):
+    """按「1. 存储与缓存 → 2. 备份模式与并发 → 3. 定时上传」顺序分组的极简设置弹窗（固定紧凑尺寸，拖动绝不跳变）。"""
+
     def __init__(self, parent, backup_mgr: CameraBackupManager, on_saved):
         super().__init__(parent)
         self.mgr = backup_mgr
         self.on_saved = on_saved
-        self.setWindowTitle("监控直传备份与本地缓存设置")
-        self.setFixedSize(520, 660)
+        self.setWindowTitle("监控备份与缓存设置")
+        self.setWindowFlags(self.windowFlags() | Qt.MSWindowsFixedSizeDialogHint)
+        self.setFixedSize(580, 470)
         cfg = backup_mgr.get_config()
 
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(20, 18, 20, 16)
-        lay.setSpacing(12)
+        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setSpacing(10)
 
-        tip = QLabel("💡 一秒不漏 + 崩溃续传：录像结束 5 分钟即刻抓取，切片前后各重叠 2 秒防关键帧丢秒，先落本地防崩溃缓存池再异步直传上云。")
-        tip.setWordWrap(True)
-        tip.setStyleSheet("background:#EBF4FF; color:#1D4ED8; padding:10px 12px; border-radius:10px; font-size:12px;")
-        lay.addWidget(tip)
+        tabs = QTabWidget()
+        lay.addWidget(tabs, 1)
 
-        form = QFormLayout()
-        form.setSpacing(10)
+        # ---- Tab 1：1. 存储与防爆缓存（基础配置，两种模式共用） ----
+        w_store = QWidget()
+        ls = QVBoxLayout(w_store)
+        ls.setContentsMargins(14, 14, 14, 10)
+        ls.setSpacing(10)
+
+        fs = QFormLayout()
+        fs.setSpacing(10)
         self.ed_root = QLineEdit(str(cfg.get("cloud_root_dir") or "摄像头回放"))
-        self.sp_retain = self._spin(cfg.get("retain_days", 3), 1, 30, " 天")
-        self.sp_safe = self._spin(cfg.get("safe_minutes", 5), 2, 1440, " 分钟（推荐 5）")
-        self.sp_overlap = self._spin(cfg.get("overlap_sec", 2), 0, 10, " 秒（切片衔接重叠防丢秒）")
-        self.sp_slice = self._spin(cfg.get("slice_min", 30), 5, 1440, " 分钟（推荐 30）")
-        self.sp_workers = self._spin(cfg.get("workers", 2), 1, 4, " 路")
-        self.sp_scan = self._spin(cfg.get("scan_min", 3), 1, 1440, " 分钟")
-        self.sp_cache = self._spin(cfg.get("cache_max_gb", 10), 2, 200, " GB（防崩溃缓存池上限）")
-        self.sp_free = self._spin(cfg.get("min_free_gb", 5), 1, 1024, " GB（低于此值暂停拉流）")
-        self.sp_keep = self._spin(cfg.get("cloud_keep_days", 30), 0, 365, " 天（0=永不自动删除）")
-        self.sp_day_hr = self._spin(cfg.get("day_hour", 1), 0, 23, " 点（冷备份定时执行）")
+        self.sp_retain = self._spin(cfg.get("retain_days", 3), 1, 30, " 天（摄像头云存有效期）")
+        self.sp_cache = self._spin(cfg.get("cache_max_gb", 10), 2, 200, " GB（本地防崩溃缓存上限）")
+        self.sp_free = self._spin(cfg.get("min_free_gb", 5), 1, 1024, " GB（磁盘低于此值停拉流）")
+        self.sp_keep = self._spin(cfg.get("cloud_keep_days", 30), 0, 365, " 天（0 = 永不自动删除）")
+
+        row_tmp = QHBoxLayout()
         self.ed_tmp = QLineEdit(str(cfg.get("tmp_dir") or ""))
-        self.ed_tmp.setPlaceholderText("留空使用默认目录，可填写如 D:\\cmcc_tmp")
+        self.ed_tmp.setPlaceholderText("留空使用默认目录，如 D:\\cmcc_tmp")
+        row_tmp.addWidget(self.ed_tmp, 1)
+        row_tmp.addWidget(_btn("浏览...", "", self._pick_tmp_dir))
 
-        form.addRow("云盘保存根目录：", self.ed_root)
-        form.addRow("摄像头云存保留期：", self.sp_retain)
-        form.addRow("录完等待安全期：", self.sp_safe)
-        form.addRow("切片边界重叠：", self.sp_overlap)
-        form.addRow("单段切片时长：", self.sp_slice)
-        form.addRow("拉流并发路数：", self.sp_workers)
-        form.addRow("扫描周期：", self.sp_scan)
-        form.addRow("本地待传缓存上限：", self.sp_cache)
-        form.addRow("磁盘最小剩余保护：", self.sp_free)
-        form.addRow("移动云盘保留期：", self.sp_keep)
-        form.addRow("每日冷备份小时：", self.sp_day_hr)
-        form.addRow("拉流临时目录：", self.ed_tmp)
-        lay.addLayout(form)
+        fs.addRow("云盘保存根目录：", self.ed_root)
+        fs.addRow("摄像头云存期：", self.sp_retain)
+        fs.addRow("防崩溃缓存上限：", self.sp_cache)
+        fs.addRow("磁盘最小保留：", self.sp_free)
+        fs.addRow("云端录像保留：", self.sp_keep)
+        fs.addRow("拉流临时目录：", row_tmp)
+        ls.addLayout(fs)
 
-        self.chk_day_auto = QCheckBox("冷备份模式下启用每日定时自动冷备份（支持跨天自动补齐）")
+        tip_s = QLabel("说明：切片前后已内置固定 2 秒重叠防丢秒；拉流临时上限会自动联动并发路数与磁盘底线，无需手动折腾。")
+        tip_s.setWordWrap(True)
+        tip_s.setStyleSheet("color:#64748B; font-size:11px; padding-top:4px;")
+        ls.addWidget(tip_s)
+        ls.addStretch()
+        tabs.addTab(w_store, "1. 存储与缓存")
+
+        # ---- Tab 2：2. 备份模式与并发（连续归档 vs 整日冷备份 互斥清晰） ----
+        w_mode = QWidget()
+        lm = QVBoxLayout(w_mode)
+        lm.setContentsMargins(14, 12, 14, 10)
+        lm.setSpacing(10)
+
+        mode_row = QHBoxLayout()
+        lbl_m = QLabel("备份模式：")
+        lbl_m.setStyleSheet("font-weight:700; color:#0F172A;")
+        self.rb_mode_cont = QRadioButton("连续归档（一秒不漏 · 推荐）")
+        self.rb_mode_cold = QRadioButton("整日冷备份（定时整天拉取）")
+        if (cfg.get("mode") or "continuous") == "cold":
+            self.rb_mode_cold.setChecked(True)
+        else:
+            self.rb_mode_cont.setChecked(True)
+        mode_row.addWidget(lbl_m)
+        mode_row.addWidget(self.rb_mode_cont)
+        mode_row.addWidget(self.rb_mode_cold)
+        mode_row.addStretch()
+        lm.addLayout(mode_row)
+
+        # 通用拉流切片并发一行
+        comm_row = QHBoxLayout()
+        self.sp_slice = self._spin(cfg.get("slice_min", 30), 5, 1440, " 分钟/片")
+        self.sp_workers = self._spin(cfg.get("workers", 2), 1, 4, " 路并发")
+        comm_row.addWidget(QLabel("切片时长："))
+        comm_row.addWidget(self.sp_slice, 1)
+        comm_row.addWidget(QLabel("拉流并发："))
+        comm_row.addWidget(self.sp_workers, 1)
+        lm.addLayout(comm_row)
+
+        # 分组 A：连续归档专属
+        self.grp_cont = QGroupBox("连续归档专属参数（选「连续归档」时生效）")
+        fc = QFormLayout(self.grp_cont)
+        fc.setContentsMargins(12, 12, 12, 10)
+        fc.setSpacing(8)
+        self.sp_safe = self._spin(cfg.get("safe_minutes", 5), 2, 1440, " 分钟（录完即抓，推荐 5）")
+        self.sp_scan = self._spin(cfg.get("scan_min", 3), 1, 1440, " 分钟（自动巡检，推荐 3）")
+        fc.addRow("录完等待安全期：", self.sp_safe)
+        fc.addRow("自动巡检周期：", self.sp_scan)
+        lm.addWidget(self.grp_cont)
+
+        # 分组 B：整日冷备份专属
+        self.grp_cold = QGroupBox("整日冷备份专属参数（选「整日冷备份」时生效）")
+        fd = QFormLayout(self.grp_cold)
+        fd.setContentsMargins(12, 12, 12, 10)
+        fd.setSpacing(8)
+        self.chk_day_auto = QCheckBox("启用每日定时自动冷备份（支持跨天补齐）")
         self.chk_day_auto.setChecked(bool(cfg.get("day_auto", True)))
-        lay.addWidget(self.chk_day_auto)
+        self.sp_day_hr = self._spin(cfg.get("day_hour", 1), 0, 23, " 点自动执行")
+        fd.addRow(self.chk_day_auto)
+        fd.addRow("每日执行时间：", self.sp_day_hr)
+        lm.addWidget(self.grp_cold)
+        lm.addStretch()
 
-        # 定时后台上传设置区
-        self.chk_up_sched = QCheckBox("开启定时窗口自动上传（关闭=随时后台直传；开启=仅设定时段上传，平时先存本地缓存）")
+        self.rb_mode_cont.toggled.connect(self._sync_mode_groups)
+        self._sync_mode_groups()
+        tabs.addTab(w_mode, "2. 备份模式与并发")
+
+        # ---- Tab 3：3. 定时错峰上传 ----
+        w_up = QWidget()
+        lu = QVBoxLayout(w_up)
+        lu.setContentsMargins(14, 16, 14, 10)
+        lu.setSpacing(12)
+
+        self.chk_up_sched = QCheckBox("开启定时窗口自动上传（不抢白天上行宽带）")
         self.chk_up_sched.setChecked(bool(cfg.get("upload_schedule_enabled", False)))
-        lay.addWidget(self.chk_up_sched)
+        self.chk_up_sched.setStyleSheet("font-weight:700; color:#0F172A;")
+        lu.addWidget(self.chk_up_sched)
 
-        up_row = QHBoxLayout()
-        up_row.addWidget(QLabel("上传时段："))
+        lbl_u_desc = QLabel(
+            "• 关闭：录像落本地缓存后随时后台直传上云；\n"
+            "• 开启：非上传时段仅抢救拉流存本地，到点后再自动批量上传（支持跨午夜，如 23 点 至 7 点）；\n"
+            "• 缓存占用达紧急阈值时会自动临时放行上传泄压，防止硬盘写满。"
+        )
+        lbl_u_desc.setWordWrap(True)
+        lbl_u_desc.setStyleSheet("background:#F8FAFC; border:1px solid #E2E8F0; border-radius:8px; padding:10px 12px; color:#475569; font-size:12px;")
+        lu.addWidget(lbl_u_desc)
+
+        self.grp_up_win = QGroupBox("上传时段与泄压阈值")
+        fu = QFormLayout(self.grp_up_win)
+        fu.setContentsMargins(12, 12, 12, 10)
+        fu.setSpacing(10)
         self.sp_up_st = self._spin(cfg.get("upload_start_hour", 0), 0, 23, " 点")
         self.sp_up_ed = self._spin(cfg.get("upload_end_hour", 8), 0, 23, " 点")
-        self.sp_up_emg = self._spin(cfg.get("upload_emergency_pct", 85), 0, 99, "% 紧急放行")
-        up_row.addWidget(self.sp_up_st)
-        up_row.addWidget(QLabel("至"))
-        up_row.addWidget(self.sp_up_ed)
-        up_row.addWidget(QLabel("缓存达"))
-        up_row.addWidget(self.sp_up_emg)
-        lay.addLayout(up_row)
+        self.sp_up_emg = self._spin(cfg.get("upload_emergency_pct", 85), 0, 99, "% 时紧急放行上传")
+        row_hrs = QHBoxLayout()
+        row_hrs.addWidget(self.sp_up_st, 1)
+        row_hrs.addWidget(QLabel("至"))
+        row_hrs.addWidget(self.sp_up_ed, 1)
+        fu.addRow("允许上传时段：", row_hrs)
+        fu.addRow("缓存紧急泄压阀：", self.sp_up_emg)
+        lu.addWidget(self.grp_up_win)
+        lu.addStretch()
+
+        self.chk_up_sched.toggled.connect(lambda on: self.grp_up_win.setEnabled(bool(on)))
+        self.grp_up_win.setEnabled(self.chk_up_sched.isChecked())
+        tabs.addTab(w_up, "3. 定时错峰上传")
 
         row_btn = QHBoxLayout()
         row_btn.addStretch()
         row_btn.addWidget(_btn("取消", "", self.reject))
         row_btn.addWidget(_btn("保存设置", "primary", self._save))
         lay.addLayout(row_btn)
+
+    def _sync_mode_groups(self):
+        is_cont = self.rb_mode_cont.isChecked()
+        self.grp_cont.setEnabled(is_cont)
+        self.grp_cold.setEnabled(not is_cont)
+
+    def _pick_tmp_dir(self):
+        d = QFileDialog.getExistingDirectory(self, "选择拉流临时目录", self.ed_tmp.text().strip() or self.mgr.tmp_dir)
+        if d:
+            self.ed_tmp.setText(d)
 
     @staticmethod
     def _spin(val: int, lo: int, hi: int, suffix: str) -> QSpinBox:
@@ -1025,15 +1120,18 @@ class BackupSettingsDialog(QDialog):
         return sp
 
     def _save(self):
+        workers_n = self.sp_workers.value()
         patch = {
+            "mode": "continuous" if self.rb_mode_cont.isChecked() else "cold",
             "cloud_root_dir": self.ed_root.text().strip() or "摄像头回放",
             "retain_days": self.sp_retain.value(),
             "safe_minutes": self.sp_safe.value(),
-            "overlap_sec": self.sp_overlap.value(),
+            "overlap_sec": 2,
             "slice_min": self.sp_slice.value(),
-            "workers": self.sp_workers.value(),
+            "workers": workers_n,
             "scan_min": self.sp_scan.value(),
             "cache_max_gb": self.sp_cache.value(),
+            "tmp_max_gb": max(4, min(12, workers_n * 2 + 1)),
             "min_free_gb": self.sp_free.value(),
             "cloud_keep_days": self.sp_keep.value(),
             "day_hour": self.sp_day_hr.value(),
@@ -1046,6 +1144,8 @@ class BackupSettingsDialog(QDialog):
         }
         try:
             self.mgr.set_config(patch)
+            if not patch["upload_schedule_enabled"]:
+                self.mgr.transfer.release_scheduled_backups()
         except Exception as exc:
             QMessageBox.critical(self, "参数校验失败", str(exc))
             return
@@ -1065,44 +1165,63 @@ class SmartRecommendDialog(QDialog):
         self.bridge = _UiBridge(self)
         self._last_rec: Optional[dict] = None
         self._last_est: Optional[dict] = None
+        self._closed = False
         self.setWindowTitle("一键智能推荐设置 & 全摄像头单日容量预测")
-        self.setMinimumSize(720, 640)
-        self.resize(760, 660)
+        self.setWindowFlags(self.windowFlags() | Qt.MSWindowsFixedSizeDialogHint)
+        self.setFixedSize(720, 580)
+
+        cfg = backup_mgr.get_config()
+        self._detected_cams = max(
+            1,
+            int(backup_mgr.devices_seen.get("cloud") or 0)
+            or int(backup_mgr.devices_seen.get("total") or 0)
+            or 1,
+        )
+        bps0, _, src0 = backup_mgr._bitrate_estimate()
+        self._detected_gbh = max(0.08, round(bps0 * 3600.0 / float(1 << 30), 2))
+        self._detected_kbps = round(bps0 / 1024.0, 1)
+        self._detected_src = src0
 
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(18, 16, 18, 16)
-        lay.setSpacing(12)
+        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setSpacing(10)
 
         tabs = QTabWidget()
         lay.addWidget(tabs, 1)
 
-        # ---- Tab 1: 一键智能推荐 ----
+        # ---- Tab 1: 一键智能推荐（自动读取爱家摄像头数与真实码率，无需手填） ----
         w_rec = QWidget()
         lr = QVBoxLayout(w_rec)
-        lr.setContentsMargins(16, 14, 16, 14)
+        lr.setContentsMargins(14, 12, 14, 10)
         lr.setSpacing(10)
 
-        top_bar = QHBoxLayout()
-        intro = QLabel("✨ 自动综合摄像头数、实测码率、3天保留期、崩溃容忍时长与宽带速度，算出不丢录像的最优参数")
-        intro.setWordWrap(True)
-        intro.setStyleSheet("color:#1D4ED8; font-size:12px; font-weight:600;")
-        top_bar.addWidget(intro, 1)
-        self.btn_auto_read = _btn("📡 读取摄像头并实测昨日容量", "soft", self._auto_read_cameras)
-        top_bar.addWidget(self.btn_auto_read)
-        lr.addLayout(top_bar)
+        # 自动从移动爱家读取结果横幅（只读，彻底告别手填摄像头数和码率）
+        probe_box = QFrame()
+        probe_box.setStyleSheet(
+            "QFrame { background:#EFF6FF; border:1px solid #BFDBFE; border-radius:10px; }"
+        )
+        pbl = QHBoxLayout(probe_box)
+        pbl.setContentsMargins(12, 9, 12, 9)
+        self.lbl_cam_probe = QLabel("")
+        self.lbl_cam_probe.setWordWrap(True)
+        self.lbl_cam_probe.setStyleSheet("border:none; background:transparent; color:#1E40AF; font-size:12px; font-weight:700;")
+        pbl.addWidget(self.lbl_cam_probe, 1)
+        self.btn_auto_read = _btn("🔄 重新读取爱家", "soft", self._auto_probe_cameras)
+        pbl.addWidget(self.btn_auto_read)
+        lr.addWidget(probe_box)
+        self._refresh_probe_banner()
 
         form = QFormLayout()
-        form.setSpacing(8)
-
-        cfg = backup_mgr.get_config()
-        cams_guess = int(backup_mgr.devices_seen.get("cloud") or 0) or int(backup_mgr.devices_seen.get("total") or 0) or 1
+        form.setSpacing(9)
 
         row_u = QHBoxLayout()
         self.cmb_unit = QComboBox()
         self.cmb_unit.addItems(["宽带兆数 (Mbps，如 100M / 30M)", "实际速度 (MB/s，如 12.5 / 3.5)"])
         self.cmb_unit.currentIndexChanged.connect(self._on_unit_changed)
         row_u.addWidget(self.cmb_unit, 1)
-        row_u.addWidget(_btn("⚡ 带入最近测速", "", self._fill_from_speedtest))
+        self.btn_run_spd = _btn("⚡ 立即实测网速", "soft", self._run_speedtest_inline)
+        row_u.addWidget(self.btn_run_spd)
+        row_u.addWidget(_btn("带入最近测速", "", self._fill_from_speedtest))
         form.addRow("带宽输入单位：", row_u)
 
         row_bw = QHBoxLayout()
@@ -1123,30 +1242,6 @@ class SmartRecommendDialog(QDialog):
         row_bw.addWidget(QLabel("上行："))
         row_bw.addWidget(self.sp_up, 1)
         form.addRow("宽带上下行：", row_bw)
-
-        row_cam = QHBoxLayout()
-        self.sp_cams = QSpinBox()
-        self.sp_cams.setRange(1, 64)
-        self.sp_cams.setValue(cams_guess)
-        self.sp_cams.setSuffix(" 台")
-        self.sp_cams.valueChanged.connect(self._recalc)
-
-        bps, _, _src = backup_mgr._bitrate_estimate()
-        default_gb_h = round(bps * 3600.0 / float(1 << 30), 2)
-        self.sp_gbh = QDoubleSpinBox()
-        self.sp_gbh.setRange(0.05, 5.0)
-        self.sp_gbh.setSingleStep(0.05)
-        self.sp_gbh.setDecimals(2)
-        self.sp_gbh.setValue(default_gb_h)
-        self.sp_gbh.setSuffix(" GB/小时/台")
-        self.sp_gbh.valueChanged.connect(self._recalc)
-
-        row_cam.addWidget(self.sp_cams)
-        row_cam.addWidget(QLabel("单路码率："))
-        row_cam.addWidget(self.sp_gbh, 1)
-        for lbl_p, val_p in (("标清0.3", 0.30), ("常规0.45", 0.45), ("2K 0.65", 0.65), ("4K 1.0", 1.00)):
-            row_cam.addWidget(_btn(lbl_p, "", lambda _=False, v=val_p: self.sp_gbh.setValue(v)))
-        form.addRow("摄像头与码率：", row_cam)
 
         row_safe = QHBoxLayout()
         self.sp_retain = QSpinBox()
@@ -1192,7 +1287,7 @@ class SmartRecommendDialog(QDialog):
         # 推荐结论卡片
         self.res_card = _make_card()
         rlay = QVBoxLayout(self.res_card)
-        rlay.setContentsMargins(16, 12, 16, 12)
+        rlay.setContentsMargins(14, 10, 14, 10)
         rlay.setSpacing(6)
         self.lbl_verdict = QLabel("")
         self.lbl_verdict.setWordWrap(True)
@@ -1213,7 +1308,7 @@ class SmartRecommendDialog(QDialog):
         # ---- Tab 2: 单日全摄像头容量实测预测 ----
         w_est = QWidget()
         le = QVBoxLayout(w_est)
-        le.setContentsMargins(16, 14, 16, 14)
+        le.setContentsMargins(14, 12, 14, 10)
         le.setSpacing(10)
 
         eb = QHBoxLayout()
@@ -1224,7 +1319,7 @@ class SmartRecommendDialog(QDialog):
         self.btn_run_est = _btn("🔍 实测预测全摄像头单日空间", "primary", self._run_day_estimate)
         eb.addWidget(self.btn_run_est)
         eb.addStretch()
-        eb.addWidget(_btn("➡ 带入左侧一键推荐", "soft", lambda: (self._apply_est_to_form(), tabs.setCurrentIndex(0))))
+        eb.addWidget(_btn("➡ 同步到一键推荐", "soft", lambda: (self._apply_est_to_form(), tabs.setCurrentIndex(0))))
         le.addLayout(eb)
 
         self.tbl_est = QTableWidget()
@@ -1249,13 +1344,99 @@ class SmartRecommendDialog(QDialog):
         lay.addLayout(btns)
 
         self._recalc()
+        # 打开弹窗时若已登录移动爱家，自动后台读取真实摄像头数与实测码率
+        if self.mgr.yk.logged_in():
+            QTimer.singleShot(80, self._auto_probe_cameras)
+
+    def closeEvent(self, event):
+        self._closed = True
+        super().closeEvent(event)
+
+    def _refresh_probe_banner(self, probing: bool = False, err: str = ""):
+        if probing:
+            self.lbl_cam_probe.setText("📡 正在从移动爱家自动读取云存摄像头数量并实测真实码率，请稍候...")
+            return
+        if err:
+            self.lbl_cam_probe.setText(f"⚠ 自动读取失败（{err[:60]}），暂按 {self._detected_cams} 台 · {self._detected_gbh:.2f} GB/h 估算")
+            return
+        if not self.mgr.yk.logged_in():
+            self.lbl_cam_probe.setText("⚠ 尚未登录移动爱家账号，暂按 1 台示例估算；登录后打开本窗口将自动读取真实台数与码率")
+            return
+        self.lbl_cam_probe.setText(
+            f"📡 已自动从移动爱家读取：{self._detected_cams} 台云存摄像头 · 平均码率 {self._detected_gbh:.2f} GB/小时/台"
+            f"（约 {self._detected_kbps:.0f} KB/s · 依据：{self._detected_src}）"
+        )
+
+    def _auto_probe_cameras(self):
+        if not self.mgr.yk.logged_in():
+            self._refresh_probe_banner()
+            QMessageBox.information(self, "提示", "请先在主界面第 ① 步登录移动爱家账号，再自动读取摄像头数量与码率")
+            return
+        self.btn_auto_read.setEnabled(False)
+        self.btn_auto_read.setText("读取中...")
+        self._refresh_probe_banner(probing=True)
+
+        def _work():
+            try:
+                res = self.mgr.probe_cameras_and_bitrate(sample_live=True)
+            except Exception as exc:
+                res = {"ok": False, "msg": str(exc)}
+
+            def _done():
+                if self._closed:
+                    return
+                self.btn_auto_read.setEnabled(True)
+                self.btn_auto_read.setText("🔄 重新读取爱家")
+                if not res.get("ok"):
+                    self._refresh_probe_banner(err=str(res.get("msg") or "未知错误"))
+                    return
+                self._detected_cams = max(1, int(res.get("cloud_cameras") or res.get("total_cameras") or 1))
+                self._detected_gbh = float(res.get("gb_per_hour") or 0.45)
+                self._detected_kbps = float(res.get("kbps") or 134.0)
+                self._detected_src = str(res.get("bitrate_source") or "自动实测")
+                self._refresh_probe_banner()
+                self._recalc()
+
+            self.bridge.call(_done)
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _run_speedtest_inline(self):
+        self.btn_run_spd.setEnabled(False)
+        self.btn_run_spd.setText("测速中...")
+
+        def _work():
+            try:
+                res = self.mgr.speedtest(do_upload=True)
+            except Exception as exc:
+                res = {"ok": False, "err": str(exc)}
+
+            def _done():
+                self.btn_run_spd.setEnabled(True)
+                self.btn_run_spd.setText("⚡ 立即实测网速")
+                sp = res.get("speed") or self.mgr.speed or {}
+                d = sp.get("down")
+                u = sp.get("up")
+                if d or u:
+                    self.cmb_unit.setCurrentIndex(1)
+                    if d:
+                        self.sp_down.setValue(float(d))
+                    if u:
+                        self.sp_up.setValue(float(u))
+                    self._recalc()
+                else:
+                    QMessageBox.warning(self, "测速未完成", str(res.get("err") or "未能测出有效速率，请手动输入宽带兆数"))
+
+            self.bridge.call(_done)
+
+        threading.Thread(target=_work, daemon=True).start()
 
     def _fill_from_speedtest(self):
         sp = self.mgr.speed or {}
         d = sp.get("down")
         u = sp.get("up")
         if not d and not u:
-            QMessageBox.information(self, "提示", "尚未执行过测速，请先在监控页点击「⚡ 直传测速」，或直接手动输入宽带兆数。")
+            QMessageBox.information(self, "提示", "尚未测速，请直接点击左侧「⚡ 立即实测网速」，或手动输入宽带兆数。")
             return
         self.cmb_unit.setCurrentIndex(1)  # MB/s
         if d:
@@ -1285,7 +1466,7 @@ class SmartRecommendDialog(QDialog):
             def _done():
                 self.btn_run_est.setEnabled(True)
                 self.btn_auto_read.setEnabled(True)
-                self.btn_auto_read.setText("📡 读取摄像头并实测昨日容量")
+                self.btn_auto_read.setText("🔄 重新读取爱家")
                 if not res.get("ok"):
                     self.lbl_est_total.setText(f"查询失败：{res.get('msg') or '未知错误'}")
                     return
@@ -1325,9 +1506,12 @@ class SmartRecommendDialog(QDialog):
             return
         tot = self._last_est["total"]
         if tot.get("devices", 0) > 0:
-            self.sp_cams.setValue(int(tot["devices"]))
+            self._detected_cams = int(tot["devices"])
         if tot.get("avg_gb_per_hour_per_cam", 0) > 0:
-            self.sp_gbh.setValue(float(tot["avg_gb_per_hour_per_cam"]))
+            self._detected_gbh = float(tot["avg_gb_per_hour_per_cam"])
+            self._detected_kbps = round(self._detected_gbh * (1 << 30) / 3600.0 / 1024.0, 1)
+            self._detected_src = str(self._last_est.get("bitrate_source") or "单日预测实测")
+        self._refresh_probe_banner()
         self._recalc()
 
     def _on_unit_changed(self, idx: int):
@@ -1369,8 +1553,8 @@ class SmartRecommendDialog(QDialog):
         rec = recommend_cache_and_concurrency(
             down_mbs=down_mbs,
             up_mbs=up_mbs,
-            cameras=self.sp_cams.value(),
-            gb_per_hour_per_cam=self.sp_gbh.value(),
+            cameras=self._detected_cams,
+            gb_per_hour_per_cam=self._detected_gbh,
             slice_min=30,
             disk_free_gb=free_gb,
             retain_days=self.sp_retain.value(),
@@ -1989,36 +2173,36 @@ class MainWindow(QMainWindow):
     def _build_page_backup(self) -> QWidget:
         page = QWidget()
         lay = QVBoxLayout(page)
-        lay.setContentsMargins(20, 18, 20, 18)
-        lay.setSpacing(12)
+        lay.setContentsMargins(20, 16, 20, 16)
+        lay.setSpacing(10)
 
-        # 顶部 3 张现代概览卡片
+        # 第 1 步（最顶部）：初始化配置三卡（1.爱家账号 → 2.目标云盘 → 3.一键推荐与设置）
         row_cards = QHBoxLayout()
         row_cards.setSpacing(12)
 
-        # 卡 1：移动爱家
+        # 卡 1：第 1 步 · 移动爱家账号
         c1 = _make_card()
         l1 = QVBoxLayout(c1)
-        l1.setContentsMargins(16, 14, 16, 14)
-        l1.setSpacing(8)
-        h1 = QLabel("📱 移动爱家摄像头账号")
+        l1.setContentsMargins(14, 12, 14, 12)
+        l1.setSpacing(6)
+        h1 = QLabel("① 移动爱家账号（支持多账号）")
         h1.setStyleSheet("font-size:13px; font-weight:700; color:#1668DC;")
         l1.addWidget(h1)
         self.lbl_yk_state = QLabel("未登录")
         self.lbl_yk_state.setStyleSheet("font-size:12px; color:#475569;")
         l1.addWidget(self.lbl_yk_state)
         r1 = QHBoxLayout()
-        r1.addWidget(_btn("扫码登录", "primary", self._open_ydkj_qr))
-        r1.addWidget(_btn("网页导入(免扫码)", "soft", self._open_ydkj_web_import))
+        r1.addWidget(_btn("扫码添加", "primary", self._open_ydkj_qr))
+        r1.addWidget(_btn("网页导入", "soft", self._open_ydkj_web_import))
         l1.addLayout(r1)
         row_cards.addWidget(c1, 1)
 
-        # 卡 2：直传目标云盘
+        # 卡 2：第 2 步 · 目标移动云盘
         c2 = _make_card()
         l2 = QVBoxLayout(c2)
-        l2.setContentsMargins(16, 14, 16, 14)
-        l2.setSpacing(8)
-        h2 = QLabel("🚀 移动云盘直传目标（免挂载盘）")
+        l2.setContentsMargins(14, 12, 14, 12)
+        l2.setSpacing(6)
+        h2 = QLabel("② 移动云盘直传目标（免挂载）")
         h2.setStyleSheet("font-size:13px; font-weight:700; color:#1668DC;")
         l2.addWidget(h2)
         self.cmb_bk_acc = QComboBox()
@@ -2029,48 +2213,92 @@ class MainWindow(QMainWindow):
         l2.addWidget(self.lbl_bk_channel)
         row_cards.addWidget(c2, 1)
 
-        # 卡 3：策略与状态
+        # 卡 3：第 3 步 · 初始化推荐与参数设置（放最顶部最醒目！）
         c3 = _make_card()
         l3 = QVBoxLayout(c3)
-        l3.setContentsMargins(16, 14, 16, 14)
-        l3.setSpacing(8)
-        h3 = QLabel("⚙ 备份模式与进度")
+        l3.setContentsMargins(14, 12, 14, 12)
+        l3.setSpacing(6)
+        h3 = QLabel("③ 初始化推荐与缓存设置")
         h3.setStyleSheet("font-size:13px; font-weight:700; color:#1668DC;")
         l3.addWidget(h3)
-        r3 = QHBoxLayout()
-        self.rb_cont = QRadioButton("连续归档(一秒不漏)")
-        self.rb_cold = QRadioButton("整日冷备份")
+        lbl_rec_hint = QLabel("首次使用先点「一键智能推荐」自动算最优缓存")
+        lbl_rec_hint.setStyleSheet("font-size:11px; color:#64748B;")
+        l3.addWidget(lbl_rec_hint)
+        r3_init = QHBoxLayout()
+        r3_init.addWidget(_btn("✨ 一键智能推荐", "primary", self._bk_open_bw_calc))
+        r3_init.addWidget(_btn("⚙ 详细设置", "soft", self._bk_open_settings))
+        l3.addLayout(r3_init)
+        row_cards.addWidget(c3, 1)
+        lay.addLayout(row_cards)
+
+        # 第 2 步：选择备份方式并启动（清晰的逻辑步骤：选模式 -> 看说明 -> 点开始！）
+        ctrl_card = _make_card()
+        cl = QVBoxLayout(ctrl_card)
+        cl.setContentsMargins(16, 12, 16, 12)
+        cl.setSpacing(8)
+
+        ctrl_top = QHBoxLayout()
+        ctrl_top.setSpacing(10)
+        lbl_mode_t = QLabel("④ 选择备份方式并启动：")
+        lbl_mode_t.setStyleSheet("font-size:13px; font-weight:700; color:#1668DC;")
+        ctrl_top.addWidget(lbl_mode_t)
+        self.rb_cont = QRadioButton("连续归档（一秒不漏 · 推荐）")
+        self.rb_cold = QRadioButton("整日冷备份（每天定时拉前一天）")
         if (self.backup.get_config().get("mode") or "continuous") == "cold":
             self.rb_cold.setChecked(True)
         else:
             self.rb_cont.setChecked(True)
         self.rb_cont.toggled.connect(self._on_bk_mode_changed)
-        r3.addWidget(self.rb_cont)
-        r3.addWidget(self.rb_cold)
-        r3.addStretch()
-        self.btn_bk_pause = _btn("⏸ 暂停", "warn", self._toggle_bk_pause)
-        r3.addWidget(self.btn_bk_pause)
-        l3.addLayout(r3)
+        ctrl_top.addWidget(self.rb_cont)
+        ctrl_top.addWidget(self.rb_cold)
+        ctrl_top.addStretch()
         self.lbl_bk_summary = QLabel("今日 0 成功 / 0 失败")
-        self.lbl_bk_summary.setWordWrap(True)
-        self.lbl_bk_summary.setStyleSheet("font-size:12px; color:#475569;")
-        l3.addWidget(self.lbl_bk_summary)
-        row_cards.addWidget(c3, 1)
-        lay.addLayout(row_cards)
+        self.lbl_bk_summary.setStyleSheet("font-size:12px; color:#475569; font-weight:600;")
+        ctrl_top.addWidget(self.lbl_bk_summary)
+        cl.addLayout(ctrl_top)
 
-        # 防崩溃本地缓存状态横幅
+        self.lbl_mode_desc = QLabel("")
+        self.lbl_mode_desc.setWordWrap(True)
+        self.lbl_mode_desc.setStyleSheet("font-size:11px; color:#64748B;")
+        cl.addWidget(self.lbl_mode_desc)
+
+        ctrl_btns = QHBoxLayout()
+        ctrl_btns.setSpacing(10)
+        self.btn_bk_pause = _btn("▶ 开始自动备份", "primary", self._start_or_pause_backup)
+        ctrl_btns.addWidget(self.btn_bk_pause)
+        self.btn_mode_action = _btn("🚀 抢救最早 1-2 天", "warn", self._bk_mode_secondary_action)
+        ctrl_btns.addWidget(self.btn_mode_action)
+        ctrl_btns.addWidget(_btn("🔍 立即巡检一次", "soft", self._bk_scan_now))
+
+        btn_tools = QPushButton("🧰 维护工具 ▾")
+        btn_tools.setCursor(Qt.PointingHandCursor)
+        tools_menu = QMenu(btn_tools)
+        tools_menu.addAction("📅 手动冷备指定日期", self._bk_cold_day)
+        tools_menu.addAction("🔍 全量查漏补缺（深度巡检）", self._bk_gap_fill)
+        tools_menu.addAction("🔄 重传失败片段", self._bk_requeue_missing)
+        tools_menu.addAction("✅ 复查云端文件完整性", self._bk_verify_cloud)
+        tools_menu.addSeparator()
+        tools_menu.addAction("▶ 立即续传本地缓存", self._manual_recover_cache)
+        tools_menu.addAction("📂 打开本地缓存目录", lambda: os.startfile(self.transfer.staging_dir))
+        tools_menu.addSeparator()
+        tools_menu.addAction("🧹 清理云端过期录像", self._bk_cleanup_cloud)
+        btn_tools.setMenu(tools_menu)
+        ctrl_btns.addWidget(btn_tools)
+        ctrl_btns.addStretch()
+        self.btn_force_up = _btn("⚡ 立即放行上传", "warn", self._toggle_force_upload)
+        self.btn_force_up.setVisible(False)
+        ctrl_btns.addWidget(self.btn_force_up)
+        cl.addLayout(ctrl_btns)
+        lay.addWidget(ctrl_card)
+
+        # 防崩溃本地缓存精简状态条
         cban = QFrame()
         cban.setObjectName("CacheBanner")
         cbl = QHBoxLayout(cban)
-        cbl.setContentsMargins(14, 9, 14, 9)
+        cbl.setContentsMargins(14, 7, 14, 7)
         self.lbl_bk_cache = QLabel("🛡 本地防崩溃待传缓存：0 个文件 · 0 B / 上限 10 GB（崩溃/断电重启自动续传）")
         self.lbl_bk_cache.setStyleSheet("color:#166534; font-size:12px; font-weight:600;")
         cbl.addWidget(self.lbl_bk_cache, 1)
-        self.btn_force_up = _btn("⚡ 立即放行上传", "warn", self._toggle_force_upload)
-        self.btn_force_up.setVisible(False)
-        cbl.addWidget(self.btn_force_up)
-        cbl.addWidget(_btn("📂 打开缓存目录", "success", lambda: os.startfile(self.transfer.staging_dir)))
-        cbl.addWidget(_btn("▶ 立即续传缓存", "soft", self._manual_recover_cache))
         lay.addWidget(cban)
 
         # 异常告警横幅（默认隐藏）
@@ -2083,22 +2311,6 @@ class MainWindow(QMainWindow):
         al.addWidget(self.lbl_bk_alert)
         self.frm_alert.setVisible(False)
         lay.addWidget(self.frm_alert)
-
-        # 操作条
-        bar = QHBoxLayout()
-        bar.setSpacing(6)
-        bar.addWidget(_btn("🔍 立即扫描", "primary", self._bk_scan_now))
-        bar.addWidget(_btn("🚀 抢救最早1-2天", "warn", self._bk_rescue_earliest))
-        bar.addWidget(_btn("✨ 智能推荐与容量预测", "soft", self._bk_open_bw_calc))
-        bar.addWidget(_btn("🗓 整日冷备", "", self._bk_cold_day))
-        bar.addWidget(_btn("🩹 查漏补缺", "", self._bk_gap_fill))
-        bar.addWidget(_btn("↻ 重传缺失", "", self._bk_requeue_missing))
-        bar.addWidget(_btn("✅ 复查云端", "", self._bk_verify_cloud))
-        bar.addWidget(_btn("⚡ 测速", "", self._bk_speedtest))
-        bar.addWidget(_btn("🧹 清理", "", self._bk_cleanup_cloud))
-        bar.addWidget(_btn("⚙ 设置", "", self._bk_open_settings))
-        bar.addStretch()
-        lay.addLayout(bar)
 
         # 下方现代化 Tab
         tabs = QTabWidget()
@@ -2161,9 +2373,53 @@ class MainWindow(QMainWindow):
         self.backup.set_config({"mode": mode})
         self._refresh_backup_ui()
 
-    def _toggle_bk_pause(self):
-        self.backup.set_paused(not bool(self.backup.get_config().get("paused")))
+    def _start_or_pause_backup(self):
+        cfg = self.backup.get_config()
+        ready = self.yk.logged_in() and bool(self.backup.resolve_target())
+        running = ready and bool(cfg.get("enabled", True)) and not bool(cfg.get("paused", False))
+        if running:
+            self.backup.set_paused(True)
+            self._refresh_backup_ui()
+            return
+
+        # 启动前按步骤 1 -> 2 引导校验，绝不让用户摸不着头脑
+        if not self.yk.logged_in():
+            if QMessageBox.question(
+                self, "第 ① 步尚未完成", "尚未登录移动爱家摄像头账号，是否现在扫码添加？"
+            ) == QMessageBox.Yes:
+                self._open_ydkj_qr()
+            return
+        if not self.backup.resolve_target():
+            if QMessageBox.question(
+                self, "第 ② 步尚未完成", "尚未登录中国移动云盘账号，是否现在登录？"
+            ) == QMessageBox.Yes:
+                self._open_139_login()
+            return
+
+        mode = "continuous" if self.rb_cont.isChecked() else "cold"
+        self.backup.set_config({"enabled": True, "mode": mode, "day_auto": (mode == "cold") or bool(cfg.get("day_auto", True))})
+        self.backup.set_paused(False)
         self._refresh_backup_ui()
+        if mode == "continuous":
+            self._bk_scan_now()
+        else:
+            hr = int(self.backup.get_config().get("day_hour", 1) or 0)
+            if QMessageBox.question(
+                self,
+                "整日冷备份已启动",
+                f"已开启「整日冷备份」（每天 {hr:02d}:00 自动拉取前一日录像）。\n是否现在立即开始备份昨天的全天录像？",
+            ) == QMessageBox.Yes:
+                ds = time.strftime("%Y-%m-%d", time.localtime(time.time() - 86400))
+                threading.Thread(target=lambda: self.backup.backup_day(ds), daemon=True).start()
+
+    def _bk_mode_secondary_action(self):
+        if self.rb_cold.isChecked():
+            self._bk_cold_day()
+        else:
+            self._bk_rescue_earliest()
+
+    def _toggle_bk_pause(self):
+        self._start_or_pause_backup()
 
     def _manual_recover_cache(self):
         r = self.transfer.recover_pending_tasks(default_cloud_root=self.backup._cloud_root())
@@ -2390,14 +2646,39 @@ class MainWindow(QMainWindow):
             self.lbl_bk_channel.setText("⚠ 请先登录中国移动云盘账号")
             self.lbl_bk_channel.setStyleSheet("font-size:12px; color:#DC2626; font-weight:600;")
 
-        if st["paused"]:
-            self.btn_bk_pause.setText("▶ 继续")
-            self.btn_bk_pause.setProperty("variant", "success")
+        cfg = self.backup.get_config()
+        ready = self.yk.logged_in() and bool(st["target_ok"])
+        running = ready and bool(cfg.get("enabled", True)) and not bool(st["paused"])
+        if not running:
+            self.btn_bk_pause.setText("▶ 开始自动备份")
+            self.btn_bk_pause.setProperty("variant", "primary")
         else:
-            self.btn_bk_pause.setText("⏸ 暂停")
+            self.btn_bk_pause.setText("⏸ 暂停备份")
             self.btn_bk_pause.setProperty("variant", "warn")
         self.btn_bk_pause.style().unpolish(self.btn_bk_pause)
         self.btn_bk_pause.style().polish(self.btn_bk_pause)
+
+        # 同步备份模式单选框与模式说明、联动按钮
+        cur_mode = (cfg.get("mode") or "continuous")
+        self.rb_cont.blockSignals(True)
+        self.rb_cold.blockSignals(True)
+        self.rb_cont.setChecked(cur_mode != "cold")
+        self.rb_cold.setChecked(cur_mode == "cold")
+        self.rb_cont.blockSignals(False)
+        self.rb_cold.blockSignals(False)
+        if cur_mode == "cold":
+            hr = int(cfg.get("day_hour", 1) or 0)
+            self.lbl_mode_desc.setText(
+                f"当前「整日冷备份」：每天 {hr:02d}:00 自动拉取前一日全天录像（支持跨天补齐） · 点上方「开始自动备份」生效"
+            )
+            self.btn_mode_action.setText("📅 立即冷备指定日期")
+        else:
+            sm = int(cfg.get("safe_minutes", 5) or 5)
+            sc = int(cfg.get("scan_min", 3) or 3)
+            self.lbl_mode_desc.setText(
+                f"当前「连续归档(一秒不漏)」：录像结束 {sm} 分钟即刻抓取入本地防崩溃缓存，每 {sc} 分钟巡检补漏 · 最老优先防过期"
+            )
+            self.btn_mode_action.setText("🚀 抢救最早 1-2 天")
 
         td = st["today"]
         self.lbl_bk_summary.setText(
@@ -2405,7 +2686,6 @@ class MainWindow(QMainWindow):
         )
 
         cinfo = self.transfer.cache_summary()
-        cfg = self.backup.get_config()
         cap_gb = int(cfg.get("cache_max_gb", 10) or 10)
         sched_on = bool(cfg.get("upload_schedule_enabled"))
         allow_up, gate_note = self.backup.check_backup_upload_allowed()
@@ -2416,13 +2696,13 @@ class MainWindow(QMainWindow):
                 up_tag = "⚡ 已临时强制放行上传"
             elif allow_up:
                 self.btn_force_up.setText("⚡ 立即放行上传")
-                up_tag = gate_note or f"🟢 当前处于定时上传时段({cfg.get('upload_start_hour', 0):02d}:00–{cfg.get('upload_end_hour', 8):02d}:00)"
+                up_tag = gate_note or f"● 当前处于定时上传时段({cfg.get('upload_start_hour', 0):02d}:00–{cfg.get('upload_end_hour', 8):02d}:00)"
             else:
                 self.btn_force_up.setText("⚡ 立即放行上传")
                 up_tag = f"🌙 {gate_note}"
         else:
             self.btn_force_up.setVisible(False)
-            up_tag = "🟢 后台实时直传"
+            up_tag = "● 后台实时直传"
         self.lbl_bk_cache.setText(
             f"🛡 本地待传缓存：{cinfo['staged_files']} 个 · {fmt_bytes(cinfo['staged_bytes'])} / 上限 {cap_gb} GB · {up_tag}"
         )

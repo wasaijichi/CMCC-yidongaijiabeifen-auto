@@ -1172,6 +1172,94 @@ class CameraBackupManager:
         # 默认按 1080P/2K 实测均值 0.45 GB/h (~134 KB/s)
         return 0.45 * (1 << 30) / 3600.0, per_bps, "默认常规估算(0.45 GB/h)"
 
+    def _sample_live_playback_bps(self, cloud_devs: list[dict]) -> tuple[float, str]:
+        """从移动爱家云回放中采样 10 秒小片段实测真实码率（测完立即删除临时文件，绝不留垃圾）。"""
+        ff = self.ff()
+        if not ff or not cloud_devs:
+            return 0.0, ""
+        now = int(time.time())
+        # 从最近 24 小时内找一段有效云回放，最多试前 2 台有云存的摄像头
+        for d in cloud_devs[:2]:
+            mac = d.get("mac_id")
+            if not mac:
+                continue
+            try:
+                chs = self.yk.get_playback_channels(mac, now - 86400, now - 300) or []
+            except Exception:
+                continue
+            picked = None
+            for seg in reversed(chs):
+                st = int(seg.get("startTime") or 0)
+                ed = int(seg.get("endTime") or 0)
+                if st > 10 ** 12:
+                    st //= 1000
+                if ed > 10 ** 12:
+                    ed //= 1000
+                if ed - st >= 20:
+                    picked = (max(st, ed - 30), min(ed, max(st, ed - 30) + 15))
+                    break
+            if not picked:
+                continue
+            sample_ts = os.path.join(self.tmp_dir, f"_bitrate_probe_{int(time.time() * 1000)}.ts")
+            try:
+                pb = self.yk.create_playback(mac, picked[0] * 1000, picked[1] * 1000)
+                url = (pb or {}).get("url")
+                if not url:
+                    continue
+                cmd = [
+                    ff, "-hide_banner", "-loglevel", "error",
+                    "-user_agent", UA, "-referer", "https://video.komect.com/",
+                    "-rw_timeout", "15000000",
+                    "-i", url,
+                    "-map", "0:v:0", "-map", "0:a:0?",
+                    "-c", "copy", "-t", "10",
+                    "-f", "mpegts", "-y", sample_ts,
+                ]
+                subprocess.run(cmd, capture_output=True, timeout=35, creationflags=CREATE_NO_WINDOW)
+                if os.path.isfile(sample_ts):
+                    sz = os.path.getsize(sample_ts)
+                    _, _, dur = self._probe_video_codec(sample_ts)
+                    if sz >= 32 * 1024 and dur >= 3.0:
+                        bps = sz / float(dur)
+                        return bps, f"爱家云回放实测({dur:.0f}秒样本)"
+            except Exception:
+                continue
+            finally:
+                if os.path.exists(sample_ts):
+                    try:
+                        os.remove(sample_ts)
+                    except OSError:
+                        pass
+        return 0.0, ""
+
+    def probe_cameras_and_bitrate(self, sample_live: bool = True) -> dict:
+        """自动从移动爱家读取云存摄像头数量 + 真实码率（优先历史归档，新装无记录时自动采样10秒云回放实测）。"""
+        if not self.yk.logged_in():
+            return {"ok": False, "msg": "尚未登录移动爱家账号"}
+        devs = self.yk.get_devices(force=True) or []
+        self._refresh_name_disambig(devs)
+        cloud_devs = [d for d in devs if d.get("mac_id") and d.get("cloud_status") == 1]
+        self.devices_seen = {"total": len(devs), "cloud": len(cloud_devs), "ts": time.time()}
+
+        bps, _per, src = self._bitrate_estimate()
+        # 若尚无历史归档记录，自动从移动爱家云回放采样 10 秒实测真实码率
+        if "默认" in src and sample_live and cloud_devs:
+            live_bps, live_src = self._sample_live_playback_bps(cloud_devs)
+            if live_bps > 0:
+                bps = live_bps
+                src = live_src
+
+        gb_per_hour = max(0.08, min(3.0, bps * 3600.0 / float(1 << 30)))
+        return {
+            "ok": True,
+            "total_cameras": len(devs),
+            "cloud_cameras": len(cloud_devs),
+            "bps": int(bps),
+            "kbps": round(bps / 1024.0, 1),
+            "gb_per_hour": round(gb_per_hour, 2),
+            "bitrate_source": src,
+        }
+
     def estimate_day(self, date_str: str, macs: Optional[list[str]] = None) -> dict:
         """实测预测某一天全部云存储摄像头的总录像时长、预计占盘 GB 与未备份 GB（只查时段不下载）。"""
         if not self.yk.logged_in():

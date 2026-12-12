@@ -740,6 +740,37 @@ class CoreUnitTests(unittest.TestCase):
         self.assertFalse(bad_f.exists())
         self.assertFalse(done_f.exists())
 
+    def test_probe_cameras_and_bitrate_auto_read(self):
+        """验证从移动爱家自动读取云存摄像头数量与实测码率（含新装无历史时自动10秒回放采样与清理）。"""
+        yk = _FakeYdkjClient()
+        yk.get_devices = lambda force=False: [
+            {"mac_id": "M1", "mac_name": "客厅", "cloud_status": 1},
+            {"mac_id": "M2", "mac_name": "门口", "cloud_status": 1},
+            {"mac_id": "M3", "mac_name": "无云存", "cloud_status": 0},
+        ]
+        mgr = camera_backup.CameraBackupManager(
+            data_dir=str(self.base / "bk_probe"),
+            yk=yk,
+            transfer_engine=self.engine,
+            ffmpeg_getter=lambda: "fake_ffmpeg",
+        )
+        # 1) 新装无历史归档时，自动调用 _sample_live_playback_bps 实测码率
+        with mock.patch.object(mgr, "_sample_live_playback_bps", return_value=(160 * 1024.0, "爱家云回放实测(10秒样本)")):
+            res = mgr.probe_cameras_and_bitrate(sample_live=True)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["total_cameras"], 3)
+        self.assertEqual(res["cloud_cameras"], 2)
+        self.assertAlmostEqual(res["gb_per_hour"], round(160 * 1024.0 * 3600 / float(1 << 30), 2), places=2)
+        self.assertIn("爱家云回放实测", res["bitrate_source"])
+
+        # 2) 已有历史归档时，直接用历史真实归档码率，不再发采样请求
+        mgr.state["done"]["M1|1000|2800"] = {"bytes": 216 * 1024 * 1024, "cloud": "ok"}  # 1800s = 216MB -> 122.88KB/s
+        with mock.patch.object(mgr, "_sample_live_playback_bps", side_effect=AssertionError("不应触发采样")):
+            res2 = mgr.probe_cameras_and_bitrate(sample_live=True)
+        self.assertTrue(res2["ok"])
+        self.assertEqual(res2["cloud_cameras"], 2)
+        self.assertIn("历史归档实测", res2["bitrate_source"])
+
     def test_ffmpeg_bundled_available(self):
         ff = camera_backup.find_ffmpeg()
         self.assertTrue(bool(ff and os.path.isfile(ff)), f"ffmpeg not found: {ff}")
