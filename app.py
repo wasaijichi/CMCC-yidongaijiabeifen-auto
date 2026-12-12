@@ -2190,6 +2190,7 @@ class MainWindow(QMainWindow):
         h1.setStyleSheet("font-size:13px; font-weight:700; color:#1668DC;")
         l1.addWidget(h1)
         self.lbl_yk_state = QLabel("未登录")
+        self.lbl_yk_state.setWordWrap(True)
         self.lbl_yk_state.setStyleSheet("font-size:12px; color:#475569;")
         l1.addWidget(self.lbl_yk_state)
         r1 = QHBoxLayout()
@@ -3427,12 +3428,6 @@ class MainWindow(QMainWindow):
         self._refresh_transfers_ui()
         if self.stack.currentIndex() == 1:
             self._refresh_backup_ui()
-        st = self.backup.status()
-        self.lbl_side_state.setText(
-            f"拉流中({st['active']}) · v{APP_VERSION}"
-            if st["active"]
-            else (f"备份已暂停 · v{APP_VERSION}" if st["paused"] else f"直传通道就绪 · v{APP_VERSION}")
-        )
 
 
 def main():

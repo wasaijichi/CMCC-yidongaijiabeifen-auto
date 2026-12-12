@@ -1,8 +1,37 @@
 # 移动爱家监控备份助手 v1.0.1
 
-> 开源项目主页：[https://github.com/wasaijichi/CMCC-yidongaijiabeifen-auto](https://github.com/wasaijichi/CMCC-yidongaijiabeifen-auto) · 作者：**Wasaijichi**
+> 开源项目主页：[https://github.com/wasaijichi/CMCC-yidongaijiabeifen-auto](https://github.com/wasaijichi/CMCC-yidongaijiabeifen-auto) · 作者：**Wasaijichi** · [下载最新 v1.0.1 绿色单文件版](https://github.com/wasaijichi/CMCC-yidongaijiabeifen-auto/releases/tag/v1.0.1)
 
-基于 **PySide6 (Qt 6) Windows 11 Fluent 现代桌面界面** 打造的全新一体化 Windows 桌面软件：将 **中国移动云盘直传上传/下载** 与 **移动爱家摄像头云回放自动备份** 深度融合，全程走移动云盘个人直传通道（**无需挂载本地磁盘、无需 WinFsp**），并保留可选的 WinFsp 磁盘挂载页签。
+基于 **PySide6 (Qt 6) Windows 11 Fluent 现代桌面界面** 打造的全新一体化 Windows 桌面软件：将 **中国移动云盘直传上传/下载** 与 **移动爱家摄像头云回放自动备份** 深度融合，全程走移动云盘个人直传通道（**无需挂载本地磁盘、无需 WinFsp**），全部默认缓存与配置严格保存在 **软件当前目录 `data\`** 下，开箱即用。
+
+---
+
+## 软件界面预览
+
+### 1. 监控自动备份主界面（`① → ② → ③ → ④` 有序向导 + 左下角三通道实时流量实况）
+顶部按顺序引导登录移动爱家多账号、选定移动云盘直传目标、打开一键智能推荐，下方自由切换「连续归档（一秒不漏）」与「整日冷备份」并一键启停；左下角常驻 60 秒实时波形图，独立区分 **移动云盘上行/下行（蓝/青线）** 与 **移动爱家拉流下行（橙线）** 及本地防爆缓存水位。
+
+![监控自动备份主界面](docs/screenshots/01_backup_main.png)
+
+### 2. 一键智能推荐 & 全摄像头单日容量预测（自动读取摄像头数与真实码率）
+打开弹窗即自动从移动爱家读取云存摄像头数量，并自动实测真实码率（优先历史归档实测，新装无记录时自动拉取 10 秒云回放样本实测并秒删临时文件），结合宽带速率、崩溃容忍时长与定时上传窗口一键算出并应用最优防爆参数。
+
+![一键智能推荐设置](docs/screenshots/02_smart_recommend.png)
+
+### 3. 三页有序设置弹窗（连续归档 vs 整日冷备份互斥分组）
+按 `1. 存储与缓存` → `2. 备份模式与并发` → `3. 定时错峰上传` 清晰分区，选中某一模式时另一模式参数自动灰置，一眼分清、绝不混淆。
+
+![备份与缓存设置弹窗](docs/screenshots/03_settings_modes.png)
+
+### 4. 移动云盘免挂载直传文件管理
+直接浏览移动云盘目录，支持文件/文件夹批量直传上传（SHA256 秒传 + 100MB/512MB 分片断点续传）、Range 断点下载、新建目录、重命名与移入回收站，无需安装 WinFsp。
+
+![移动云盘文件直传](docs/screenshots/04_cloud_files.png)
+
+### 5. 双平台多账号管理 & 实时运行日志
+同时支持 **中国移动云盘多账号** 与 **移动爱家摄像头多账号池**（自动聚合设备并按 MAC 去重、跨账号同名摄像头自动消歧防目录冲突），后台每 15 分钟自动巡检续期并支持 HTTP 401 无感续期重试。
+
+![双平台多账号管理与实时日志](docs/screenshots/05_accounts_logs.png)
 
 ---
 
