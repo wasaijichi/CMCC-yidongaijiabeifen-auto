@@ -158,8 +158,11 @@ def fmt_gb(num_bytes: int) -> str:
 # ---------- 每日健康日志 ----------
 
 def health_log_path() -> str:
-    base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
-    return os.path.join(base, "Cloud139Mount", "logs", "health.log")
+    try:
+        import token_store
+        return str(token_store.APP_DIR / "logs" / "health.log")
+    except Exception:
+        return os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "logs", "health.log")
 
 
 def _rss_mb():
@@ -558,9 +561,12 @@ def classify_transfer_scope(path: str) -> str:
     return "normal"
 
 
-# ---- 本月传输统计（落盘持久化，重启不清零） ----
-STATS_DIR = os.path.join(os.environ.get("LOCALAPPDATA",
-                                        os.path.expanduser("~")), "Cloud139Mount")
+# ---- 可选挂载盘缓存与统计（统一落在软件当前目录 data/mount_cache/，绝不跑去 AppData） ----
+try:
+    import token_store as _ts_mod
+    STATS_DIR = str(_ts_mod.APP_DIR / "mount_cache")
+except Exception:
+    STATS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "mount_cache")
 
 SETTINGS_FILE = os.path.join(STATS_DIR, "settings.json")
 AUTO_CACHE_FREE_RATIO = 0.25      # 自动模式: 用本地磁盘剩余空间的 25%

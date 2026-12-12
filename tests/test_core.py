@@ -220,6 +220,13 @@ class CoreUnitTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_token_store_save_update_and_remove(self):
+        # 验证未设置 CMCC_DATA_DIR 时，默认缓存数据目录严格位于软件当前目录 data/ 下，绝不跑到 AppData
+        with mock.patch.dict(os.environ, {"CMCC_DATA_DIR": ""}, clear=False):
+            resolved = token_store._resolve_app_dir()
+            self.assertEqual(resolved.name, "data")
+            self.assertEqual(resolved.parent.resolve(), Path(token_store.__file__).resolve().parent)
+            self.assertNotIn("appdata", str(resolved).lower())
+
         token_store.save_account("13800001111", "auth_v1", {"user_domain_id": "u1"})
         accs = token_store.load_accounts(provider="139")
         self.assertIn("13800001111", accs)

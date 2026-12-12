@@ -84,10 +84,11 @@ GITHUB_AUTHOR = "Wasaijichi"
 AVAILABLE_DRIVES = [chr(c) for c in range(ord("M"), ord("Z") + 1)]
 QR_TTL = 60
 
-# ---------- 日志 ----------
+# ---------- 数据、缓存与日志（默认固定在软件当前目录 data/） ----------
 DATA_DIR = token_store.APP_DIR
 LOG_DIR = DATA_DIR / "logs"
-LOG_DIR.mkdir(parents=True, exist_ok=True)
+for _d in (DATA_DIR, LOG_DIR, DATA_DIR / "pending_uploads", DATA_DIR / "archive_tmp"):
+    _d.mkdir(parents=True, exist_ok=True)
 _UI_LOG_QUEUE: queue.Queue = queue.Queue(maxsize=1000)
 
 
@@ -977,7 +978,7 @@ class BackupSettingsDialog(QDialog):
 
         row_tmp = QHBoxLayout()
         self.ed_tmp = QLineEdit(str(cfg.get("tmp_dir") or ""))
-        self.ed_tmp.setPlaceholderText("留空使用默认目录，如 D:\\cmcc_tmp")
+        self.ed_tmp.setPlaceholderText("留空=软件当前目录\\data\\archive_tmp，也可自选其他目录")
         row_tmp.addWidget(self.ed_tmp, 1)
         row_tmp.addWidget(_btn("浏览...", "", self._pick_tmp_dir))
 

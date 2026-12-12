@@ -12,6 +12,7 @@ import logging
 import os
 import pathlib
 import shutil
+import sys
 import threading
 import time
 
@@ -19,10 +20,15 @@ log = logging.getLogger("token_store")
 
 
 def _resolve_app_dir() -> pathlib.Path:
+    """默认固定在软件所在当前目录的 data/ 下（绝不跑到 C 盘 AppData 做缓存）。"""
     custom = (os.environ.get("CMCC_DATA_DIR") or "").strip()
     if custom:
         return pathlib.Path(custom)
-    return pathlib.Path(os.environ.get("LOCALAPPDATA", os.path.expanduser("~"))) / "CMCCCloudBackup"
+    if getattr(sys, "frozen", False):
+        base = pathlib.Path(sys.executable).resolve().parent
+    else:
+        base = pathlib.Path(__file__).resolve().parent
+    return base / "data"
 
 
 APP_DIR = _resolve_app_dir()

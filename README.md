@@ -89,12 +89,13 @@ python -m venv .venv
 
 ## 数据与缓存目录
 
-默认目录：`%LOCALAPPDATA%\CMCCCloudBackup\`（可通过环境变量 `CMCC_DATA_DIR` 自定义）
-- `pending_uploads/`：崩溃保护本地待传缓存池（默认上限 `10 GB`，可在设置中调整 `2–200 GB`）
-- `direct_upload_journal.json` / `direct_download_journal.json`：分片断点续传账本
-- `archive_state.json`：监控已归档区间账本（写前持久化）
-- `auth.json` / `auth.json.bak` / `ydkj_state.json`：本地账号凭据与自动备份（绝不上传仓库）
-- `logs/app.log`：轮转运行日志
+默认目录：**软件所在当前目录的 `data\`**（全便携模式，绝不跑到 C 盘 `AppData` 做缓存；也可通过环境变量 `CMCC_DATA_DIR` 自定义）：
+- `data\pending_uploads\`：崩溃保护本地待传缓存池（默认上限 `10 GB`，可在设置中调整 `2–200 GB`）
+- `data\archive_tmp\`：拉流与无损转封装临时目录（转完即删 `.ts`）
+- `data\direct_upload_journal.json` / `data\direct_download_journal.json`：分片断点续传账本
+- `data\archive_state.json`：监控已归档区间账本（写前持久化）
+- `data\auth.json` / `data\auth.json.bak` / `data\ydkj_state.json`：本地账号凭据与自动备份（绝不上传仓库）
+- `data\logs\app.log`：轮转运行日志
 
 ---
 
