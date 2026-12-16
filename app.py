@@ -2268,15 +2268,15 @@ class MainWindow(QMainWindow):
         ctrl_btns.setSpacing(10)
         self.btn_bk_pause = _btn("▶ 开始自动备份", "primary", self._start_or_pause_backup)
         ctrl_btns.addWidget(self.btn_bk_pause)
+        self.btn_cont_scan = _btn("🔍 立即扫描补漏", "soft", self._bk_scan_now)
+        ctrl_btns.addWidget(self.btn_cont_scan)
         self.btn_mode_action = _btn("🚀 抢救最早 1-2 天", "warn", self._bk_mode_secondary_action)
         ctrl_btns.addWidget(self.btn_mode_action)
-        ctrl_btns.addWidget(_btn("🔍 立即巡检一次", "soft", self._bk_scan_now))
 
-        btn_tools = QPushButton("🧰 维护工具 ▾")
+        # 维护菜单：仅保留与主按钮零重叠的通用事后维护项（不混入模式专属操作）
+        btn_tools = QPushButton("🧰 维护 ▾")
         btn_tools.setCursor(Qt.PointingHandCursor)
         tools_menu = QMenu(btn_tools)
-        tools_menu.addAction("📅 手动冷备指定日期", self._bk_cold_day)
-        tools_menu.addAction("🔍 全量查漏补缺（深度巡检）", self._bk_gap_fill)
         tools_menu.addAction("🔄 重传失败片段", self._bk_requeue_missing)
         tools_menu.addAction("✅ 复查云端文件完整性", self._bk_verify_cloud)
         tools_menu.addSeparator()
@@ -2671,16 +2671,22 @@ class MainWindow(QMainWindow):
         if cur_mode == "cold":
             hr = int(cfg.get("day_hour", 1) or 0)
             self.lbl_mode_desc.setText(
-                f"当前「整日冷备份」：每天 {hr:02d}:00 自动拉取前一日全天录像（支持跨天补齐） · 点上方「开始自动备份」生效"
+                f"整日冷备份：每天 {hr:02d}:00 自动拉取前一日全天录像（支持跨天补齐）"
             )
-            self.btn_mode_action.setText("📅 立即冷备指定日期")
+            self.btn_cont_scan.setVisible(False)
+            self.btn_mode_action.setText("📅 立即备份指定日期")
+            self.btn_mode_action.setProperty("variant", "soft")
         else:
             sm = int(cfg.get("safe_minutes", 5) or 5)
             sc = int(cfg.get("scan_min", 3) or 3)
             self.lbl_mode_desc.setText(
-                f"当前「连续归档(一秒不漏)」：录像结束 {sm} 分钟即刻抓取入本地防崩溃缓存，每 {sc} 分钟巡检补漏 · 最老优先防过期"
+                f"连续归档(一秒不漏)：录像结束 {sm} 分钟即抓入本地防崩溃缓存，每 {sc} 分钟自动扫描补漏 · 最老优先防过期"
             )
+            self.btn_cont_scan.setVisible(True)
             self.btn_mode_action.setText("🚀 抢救最早 1-2 天")
+            self.btn_mode_action.setProperty("variant", "warn")
+        self.btn_mode_action.style().unpolish(self.btn_mode_action)
+        self.btn_mode_action.style().polish(self.btn_mode_action)
 
         td = st["today"]
         self.lbl_bk_summary.setText(
@@ -2698,13 +2704,13 @@ class MainWindow(QMainWindow):
                 up_tag = "⚡ 已临时强制放行上传"
             elif allow_up:
                 self.btn_force_up.setText("⚡ 立即放行上传")
-                up_tag = gate_note or f"● 当前处于定时上传时段({cfg.get('upload_start_hour', 0):02d}:00–{cfg.get('upload_end_hour', 8):02d}:00)"
+                up_tag = gate_note or f"定时上传时段({cfg.get('upload_start_hour', 0):02d}:00–{cfg.get('upload_end_hour', 8):02d}:00)"
             else:
                 self.btn_force_up.setText("⚡ 立即放行上传")
                 up_tag = f"🌙 {gate_note}"
         else:
             self.btn_force_up.setVisible(False)
-            up_tag = "● 后台实时直传"
+            up_tag = "后台实时直传"
         self.lbl_bk_cache.setText(
             f"🛡 本地待传缓存：{cinfo['staged_files']} 个 · {fmt_bytes(cinfo['staged_bytes'])} / 上限 {cap_gb} GB · {up_tag}"
         )
@@ -2720,8 +2726,12 @@ class MainWindow(QMainWindow):
         self.lbl_bk_alert.setText(warn)
 
         qrows = self.backup.queue_detail(limit=80)
+        if cur_mode == "cold":
+            nxt_txt = f"下次冷备：{(st.get('day') or {}).get('next_str') or '-'}"
+        else:
+            nxt_txt = f"下次扫描：{st['next_scan_str'] or '-'}"
         self.lbl_bk_qinfo.setText(
-            f"拉流处理中：{st['active']} 片 · 排队：{st['queue']} 片 · 下次扫描：{st['next_scan_str'] or '-'}"
+            f"拉流处理中：{st['active']} 片 · 排队：{st['queue']} 片 · {nxt_txt}"
         )
         self.tbl_bk_q.setRowCount(len(qrows))
         for i, r in enumerate(qrows):
