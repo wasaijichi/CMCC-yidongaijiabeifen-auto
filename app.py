@@ -80,7 +80,7 @@ except ImportError:
     qrcode = None
 
 APP_NAME = "移动爱家监控备份助手"
-APP_VERSION = "1.0.2"
+APP_VERSION = "1.0.3"
 GITHUB_REPO_URL = "https://github.com/wasaijichi/CMCC-yidongaijiabeifen-auto"
 GITHUB_AUTHOR = "Wasaijichi"
 AVAILABLE_DRIVES = [chr(c) for c in range(ord("M"), ord("Z") + 1)]
@@ -811,6 +811,8 @@ class Cloud139LoginDialog(QDialog):
         self.setWindowTitle("登录中国移动云盘账号")
         self.setFixedSize(440, 480)
         self._stop = False
+        self._completed = False
+        self._done_lock = threading.Lock()
         self._session_id = ""
         self._qr_created = 0.0
 
@@ -1012,9 +1014,22 @@ class Cloud139LoginDialog(QDialog):
         threading.Thread(target=_work, daemon=True).start()
 
     def _finish(self, res: dict):
+        """主线程一次性完成回调：原子抢占 _completed，防扫码/短信/Cookie 并发重复触发。"""
+        with self._done_lock:
+            if self._completed:
+                return False
+            self._completed = True
         self._stop = True
+        for attr in ("_qr_timer", "_poll_timer", "_timer"):
+            tm = getattr(self, attr, None)
+            if tm is not None:
+                try:
+                    tm.stop()
+                except Exception:
+                    pass
         self.accept()
         self.on_success(res)
+        return True
 
 
 # ---------- 弹窗 2：移动爱家摄像头扫码登录 ----------
@@ -1030,6 +1045,8 @@ class YdkjQrDialog(QDialog):
         self.setWindowTitle("添加 / 登录移动爱家摄像头账号")
         self.setFixedSize(360, 410)
         self._stop = False
+        self._completed = False
+        self._done_lock = threading.Lock()
         self._qr_token = ""
 
         lay = QVBoxLayout(self)
@@ -1093,13 +1110,36 @@ class YdkjQrDialog(QDialog):
                 continue
             if st == "success":
                 self._stop = True
-                if hasattr(self.yk, "add_or_update_client"):
-                    self.yk.add_or_update_client(self._login_cli)
-                self.bridge.call(lambda i=info: (self.accept(), self.on_success(i)))
+                self.bridge.call(lambda i=info: self._finish(i))
                 return
             if st == "expired":
                 self.bridge.call(lambda: self.lbl_st.setText("二维码已过期，请点击刷新"))
                 return
+
+    def _finish(self, info: Optional[dict]):
+        """主线程一次性完成回调：原子抢占 _completed，保证 on_success 仅触发一次。"""
+        with self._done_lock:
+            if self._completed:
+                return False
+            self._completed = True
+        self._stop = True
+        for attr in ("_qr_timer", "_poll_timer", "_timer"):
+            tm = getattr(self, attr, None)
+            if tm is not None:
+                try:
+                    tm.stop()
+                except Exception:
+                    pass
+        if hasattr(self.yk, "add_or_update_client"):
+            try:
+                self.yk.add_or_update_client(self._login_cli)
+            except Exception as exc:
+                log.warning("保存移动爱家扫码账号失败: %s", exc)
+                self.lbl_st.setText(f"保存账号失败：{exc}")
+                return False
+        self.accept()
+        self.on_success(info or {})
+        return True
 
 
 # ---------- 弹窗 3：监控备份与缓存策略设置 ----------

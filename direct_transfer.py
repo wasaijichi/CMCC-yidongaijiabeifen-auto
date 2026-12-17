@@ -377,6 +377,15 @@ class DirectUploadJournal:
                 t["updated"] = time.time()
                 self._flush_locked()
 
+    def update_backup_meta(self, key: str, backup_meta: Optional[dict]):
+        with self._lock:
+            t = self.tasks.get(key)
+            if t is None:
+                return
+            t["backup_meta"] = dict(backup_meta) if backup_meta else None
+            t["updated"] = time.time()
+            self._flush_locked()
+
     def get_resumable(self, key: str, size: int, sha256: str) -> Optional[dict]:
         with self._lock:
             t = self.tasks.get(key)
@@ -1141,6 +1150,7 @@ class DirectTransferEngine:
                         "name": dev,
                         "dur": max(0, int(m.group("b")) - int(m.group("a"))),
                         "partial": False,
+                        "recovered": True,
                     },
                 )
                 adopted += 1
@@ -1157,13 +1167,20 @@ class DirectTransferEngine:
                 self._active_jkeys.add(jkey)
             done_parts = len(t.get("parts_done") or [])
             note = f"崩溃恢复续传（已传 {done_parts} 片）" if done_parts else "崩溃恢复自动续传"
+            scope = t.get("scope") or "normal"
+            bm = dict(t.get("backup_meta") or {})
+            if scope == "backup" or bm:
+                bm["recovered"] = True
+                self.journal.update_backup_meta(jkey, bm)
+            else:
+                bm = None
             tid = self.board.begin(
                 direction="上传",
                 name=t.get("cloud_name") or os.path.basename(t["local_path"]),
                 total=int(t.get("size") or 0),
                 cloud_path=t.get("cloud_path") or "",
                 local_path=t["local_path"],
-                scope=t.get("scope") or "normal",
+                scope=scope,
                 state="queued",
                 account=t.get("account") or "",
                 journal_key=jkey,
@@ -1180,9 +1197,9 @@ class DirectTransferEngine:
                     "parent_id": t.get("parent_id") or None,
                     "account": t.get("account") or None,
                     "overwrite_mode": t.get("overwrite_mode") or "auto_rename",
-                    "scope": t.get("scope") or "normal",
+                    "scope": scope,
                     "delete_local_on_success": bool(t.get("delete_local_on_success")),
-                    "backup_meta": t.get("backup_meta"),
+                    "backup_meta": bm,
                     "recovered": True,
                 }
             )
@@ -1846,6 +1863,10 @@ class DirectTransferEngine:
         size = os.path.getsize(staged_path) if os.path.isfile(staged_path) else 0
         norm_dir = _norm_cloud_path(cloud_dir_path)
         cloud_path = f"/{cloud_name}" if norm_dir == "/" else f"{norm_dir}/{cloud_name}"
+        meta = dict(backup_meta or {})
+        # 正常两级解耦异步直传标记 recovered=False；若显式传入 True（崩溃恢复场景）则保留
+        if meta.get("recovered") is not True:
+            meta["recovered"] = False
         jkey = self.journal.make_key(account or "", cloud_path, staged_path)
         self.journal.register_intent(
             key=jkey,
@@ -1857,7 +1878,7 @@ class DirectTransferEngine:
             scope="backup",
             overwrite_mode="skip_if_larger",
             delete_local_on_success=True,
-            backup_meta=backup_meta,
+            backup_meta=meta,
         )
         tid = self.board.begin(
             direction="上传",
@@ -1886,7 +1907,7 @@ class DirectTransferEngine:
                 "overwrite_mode": "skip_if_larger",
                 "scope": "backup",
                 "delete_local_on_success": True,
-                "backup_meta": dict(backup_meta),
+                "backup_meta": dict(meta),
                 "notify_backup_done": True,
             }
         )

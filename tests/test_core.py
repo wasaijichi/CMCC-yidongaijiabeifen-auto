@@ -1300,6 +1300,289 @@ class CoreUnitTests(unittest.TestCase):
                     pass
                 logging.getLogger().removeHandler(h)
 
+    def test_scan_once_no_duplicate_grid_aligned_and_fail_cooldown(self):
+        """TASK-004：连续扫描窗口前移 3 分钟时，queued/active 区间绝不重复入队；切点整点网格对齐零空洞；失败冷却生效且 force 可跳过。"""
+        mac = "AABBCCDDEEFF"
+        now = time.time()
+        ws1 = int(now - 3 * 86400 + 180)
+        we = int(now - 300)
+        yk = _FakeYdkjClient()
+        yk.get_devices = lambda force=True: [{"mac_id": mac, "mac_name": "客厅", "cloud_status": 1}]
+        yk.get_playback_channels = lambda m, start, end: [{"start_time": ws1, "end_time": we}]
+        mgr = camera_backup.CameraBackupManager(
+            data_dir=str(self.base / "bk_scan"),
+            yk=yk,
+            transfer_engine=self.engine,
+            ffmpeg_getter=lambda: "fake_ffmpeg",
+        )
+        mgr.set_config({"slice_min": 30, "safe_minutes": 5, "retain_days": 3, "scan_min": 3, "retry_delay_min": 3, "min_free_gb": 1, "tmp_max_gb": 2})
+        window = {"ws": ws1}
+        mgr._scan_window = lambda now_, cfg, deep=False: (window["ws"], we)
+        with mock.patch.object(mgr, "_ensure_workers"):
+            r1 = mgr.scan_once()
+            self.assertTrue(r1["ok"], r1)
+            self.assertGreater(r1["queued"], 0)
+            slices = []
+            for key in list(mgr.queued):
+                p = str(key).split("|")
+                if len(p) == 3 and p[0] == mac:
+                    slices.append((int(p[1]), int(p[2])))
+            slices.sort()
+            self.assertEqual(slices[0][0], ws1)
+            self.assertEqual(slices[-1][1], we)
+            for i, (a, b) in enumerate(slices):
+                self.assertLess(a, b)
+                if i:
+                    self.assertEqual(a, slices[i - 1][1], "切片之间不得有空洞或重叠")
+            lt = time.localtime(ws1)
+            day0 = int(time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, 0, 0, 0, 0, 0, -1)))
+            # 第一片结束与后续所有切点都对齐到 :00/:30 网格
+            self.assertEqual((slices[0][1] - day0) % 1800, 0)
+            for a, _b in slices[1:]:
+                self.assertEqual((a - day0) % 1800, 0, f"切片起点未对齐时钟网格: {a}")
+
+            # 第 2 次扫描 ws 前移 3 分钟：已排队/拉流中的区间必须被去重，不再重复入队
+            window["ws"] = ws1 + 180
+            r2 = mgr.scan_once()
+            self.assertTrue(r2["ok"], r2)
+            self.assertEqual(r2["queued"], 0, "queued/active 区间必须纳入覆盖去重，第二次扫描不得重复入队")
+            self.assertGreater(r2["segments"], 0)
+
+        # active 拉流中区间同样纳入去重；estimate_day 口径 include_inflight=False 仍按 done+staged 统计
+        a0 = ws1 + 3600
+        mgr.active[0] = {"mac": "MAC_ACT", "start": a0, "end": a0 + 1800}
+        self.assertEqual(mgr._uncovered_intervals("MAC_ACT", a0, a0 + 1800, {}), [])
+        self.assertEqual(
+            mgr._uncovered_intervals("MAC_ACT", a0, a0 + 1800, {}, include_inflight=False),
+            [(a0, a0 + 1800)],
+        )
+        mgr.active.clear()
+
+        # 失败冷却：3 分钟内不重复刷入队；force=True 立即放行；冷却过期后自动重试
+        mac2 = "MAC_COOLDOWN"
+        day_ts = int(time.mktime(time.strptime("2026-12-15 08:00:00", "%Y-%m-%d %H:%M:%S")))
+        seg_a, seg_b = day_ts, day_ts + 1800
+        yk2 = _FakeYdkjClient()
+        yk2.get_devices = lambda force=True: [{"mac_id": mac2, "mac_name": "测试", "cloud_status": 1}]
+        yk2.get_playback_channels = lambda m, start, end: [{"start_time": seg_a, "end_time": seg_b}]
+        mgr2 = camera_backup.CameraBackupManager(
+            data_dir=str(self.base / "bk_cool"),
+            yk=yk2,
+            transfer_engine=self.engine,
+            ffmpeg_getter=lambda: "fake_ffmpeg",
+        )
+        mgr2.set_config({"slice_min": 30, "safe_minutes": 5, "retain_days": 3, "scan_min": 3, "retry_delay_min": 3, "min_free_gb": 1, "tmp_max_gb": 2})
+        mgr2._scan_window = lambda now_, cfg, deep=False: (seg_a - 600, seg_b + 600)
+        key2 = mgr2._key(mac2, seg_a, seg_b)
+        with mock.patch.object(mgr2, "_ensure_workers"):
+            ra = mgr2.scan_once()
+            self.assertEqual(ra["queued"], 1)
+            mgr2.queued.discard(key2)
+            mgr2.state["fail"][key2] = {"count": 1, "last": int(time.time()), "err": "mock", "name": "测试"}
+            rb = mgr2.scan_once()
+            self.assertEqual(rb["queued"], 0, "冷却期内的失败切片不得重复入队")
+            self.assertGreaterEqual(rb.get("cooldown_skipped", 0), 1)
+            rc = mgr2.scan_once(force=True)
+            self.assertEqual(rc["queued"], 1, "force=True 必须跳过冷却限制立即入队")
+            mgr2.queued.discard(key2)
+            mgr2.state["fail"][key2]["last"] = int(time.time()) - 1000  # 超过 3 分钟冷却
+            rd = mgr2.scan_once()
+            self.assertEqual(rd["queued"], 1, "冷却到期后应自动重试且不放弃")
+
+    def test_split_slice_grid_alignment_and_zero_gap(self):
+        """TASK-004：split_slice 首片后可对齐本地零点的整点网格，跨午夜/短尾均无空洞。"""
+        def ts(s):
+            return int(time.mktime(time.strptime(s, "%Y-%m-%d %H:%M:%S")))
+
+        a, b = ts("2026-12-15 08:14:16"), ts("2026-12-15 10:07:19")
+        parts = camera_backup.CameraBackupManager.split_slice(a, b, 1800)
+        self.assertEqual(
+            [(x - a, y - a) for x, y in parts],
+            [(0, 15 * 60 + 44), (15 * 60 + 44, 45 * 60 + 44), (45 * 60 + 44, 75 * 60 + 44),
+             (75 * 60 + 44, 105 * 60 + 44), (105 * 60 + 44, b - a)],
+        )
+        self.assertEqual(parts[0][0], a)
+        self.assertEqual(parts[-1][1], b)
+        for i in range(1, len(parts)):
+            self.assertEqual(parts[i][0], parts[i - 1][1])
+        midnight = ts("2026-12-15 00:00:00")
+        for x, _y in parts[1:]:
+            self.assertEqual((x - midnight) % 1800, 0)
+        # 短于/等于一片时保持完整不拆
+        self.assertEqual(camera_backup.CameraBackupManager.split_slice(a, a + 1800, 1800), [(a, a + 1800)])
+        self.assertEqual(camera_backup.CameraBackupManager.split_slice(a, a + 12, 1800), [(a, a + 12)])
+        # 跨午夜网格对齐
+        c, d = ts("2026-12-15 23:45:00"), ts("2026-12-16 00:20:00")
+        cross = camera_backup.CameraBackupManager.split_slice(c, d, 1800)
+        self.assertEqual(cross, [(c, ts("2026-12-16 00:00:00")), (ts("2026-12-16 00:00:00"), d)])
+
+    def test_download_cleans_partial_ts_on_pause_and_size_failure(self):
+        """TASK-004：_download 暂停/超时/文件过小异常时，在 proc.wait 后立即删除半成品 .ts。"""
+        yk = _FakeYdkjClient()
+        mgr = camera_backup.CameraBackupManager(
+            data_dir=str(self.base / "bk_dl_clean"),
+            yk=yk,
+            transfer_engine=self.engine,
+            ffmpeg_getter=lambda: "fake_ffmpeg",
+        )
+        mgr.set_config({"min_free_gb": 1, "tmp_max_gb": 2})
+        now = int(time.time())
+        job = {"key": "AABBCCDDEEFF|%d|%d" % (now - 3600, now - 1800), "mac": "AABBCCDDEEFF",
+               "start": now - 3600, "end": now - 1800, "name": "测试"}
+        made = []
+
+        class _Stream:
+            def __init__(self, lines):
+                self.lines = list(lines)
+
+            def readline(self):
+                return self.lines.pop(0) if self.lines else b""
+
+        class _FakeProc:
+            def __init__(self, cmd, lines, size):
+                self.cmd = cmd
+                self.ts = cmd[-1]
+                made.append(self.ts)
+                Path(self.ts).write_bytes(b"T" * size)
+                self.stdout = _Stream(lines)
+                self.stderr = _Stream([])
+                self.killed = False
+
+            def kill(self):
+                self.killed = True
+
+            def wait(self, timeout=None):
+                return 0
+
+        # 1) 暂停：循环读到一行进度后触发 paused -> RuntimeError("已暂停")，半成品必须被清理
+        mgr.cfg["paused"] = True
+        try:
+            with mock.patch(
+                "camera_backup.subprocess.Popen",
+                side_effect=lambda cmd, **kw: _FakeProc(cmd, [b"out_time_us=1000000\n"], 64 * 1024),
+            ):
+                with self.assertRaises(RuntimeError) as cm:
+                    mgr._download(job, idx=0)
+            self.assertIn("已暂停", str(cm.exception))
+            self.assertTrue(made)
+            self.assertFalse(os.path.exists(made[-1]), "暂停后残留的半成品 .ts 必须立即清理")
+        finally:
+            mgr.cfg["paused"] = False
+
+        # 2) 文件过小失败：同样清理 .ts
+        made.clear()
+        with mock.patch(
+            "camera_backup.subprocess.Popen",
+            side_effect=lambda cmd, **kw: _FakeProc(cmd, [b"progress=end\n"], 1024),
+        ):
+            with self.assertRaises(RuntimeError) as cm2:
+                mgr._download(job, idx=0)
+        self.assertIn("过小", str(cm2.exception))
+        self.assertTrue(made)
+        self.assertFalse(os.path.exists(made[-1]), "失败后残留的半成品 .ts 必须立即清理")
+
+    def test_mark_recovered_upload_done_distinguishes_normal_and_recovered(self):
+        """TASK-004：正常异步直传记录 recovered=False 且日志为直传落云；真实崩溃恢复记录 recovered=True。"""
+        logs = []
+        yk = _FakeYdkjClient()
+        mgr = camera_backup.CameraBackupManager(
+            data_dir=str(self.base / "bk_recovered_log"),
+            yk=yk,
+            transfer_engine=self.engine,
+            ffmpeg_getter=lambda: "fake_ffmpeg",
+            log_cb=logs.append,
+        )
+        base_meta = {"mac": "M1", "name": "客厅", "dur": 1800, "partial": False}
+        res = {"size": 12345, "cloud_path": "/摄像头回放/客厅/2026-12-15/a.mp4", "file_id": "F1", "rapid": False}
+        mgr.mark_recovered_upload_done(
+            dict(base_meta, job_key="M1|1000|2800", start=1000, end=2800, recovered=False), res
+        )
+        mgr.mark_recovered_upload_done(
+            dict(base_meta, job_key="M1|2800|4600", start=2800, end=4600, recovered=True),
+            {"size": 23456, "cloud_path": "/摄像头回放/客厅/2026-12-15/b.mp4", "file_id": "F2", "rapid": False},
+        )
+        rows = {r["start"]: r for r in mgr.log_tail(limit=10)}
+        self.assertFalse(rows[1000]["recovered"])
+        self.assertTrue(rows[2800]["recovered"])
+        self.assertEqual(sum(1 for m in logs if "直传落云完成并入账" in m), 1)
+        self.assertEqual(sum(1 for m in logs if "崩溃恢复续传完成并入账" in m), 1)
+
+        # direct_transfer 写账本标记：正常 enqueue_staged_backup -> False；显式 True 不被覆盖
+        self.engine.stop()
+        for th in list(self.engine._workers):
+            try:
+                th.join(timeout=2.5)
+            except Exception:
+                pass
+        f1 = Path(self.engine.staging_dir) / "cam__客厅__2026-12-15__1000-1030__M1_1000_2800.mp4"
+        f2 = Path(self.engine.staging_dir) / "cam__客厅__2026-12-15__1030-1100__M1_2800_4600.mp4"
+        f1.write_bytes(b"A" * (64 * 1024))
+        f2.write_bytes(b"B" * (64 * 1024))
+        self.engine.enqueue_staged_backup(
+            staged_path=str(f1), cloud_dir_path="/摄像头回放/客厅/2026-12-15", cloud_name="a.mp4",
+            account="acc", backup_meta={"job_key": "M1|1000|2800", "mac": "M1", "start": 1000, "end": 2800},
+        )
+        self.engine.enqueue_staged_backup(
+            staged_path=str(f2), cloud_dir_path="/摄像头回放/客厅/2026-12-15", cloud_name="b.mp4",
+            account="acc",
+            backup_meta={"job_key": "M1|2800|4600", "mac": "M1", "start": 2800, "end": 4600, "recovered": True},
+        )
+        by_name = {t["cloud_name"]: t for t in self.engine.journal.pending_tasks(scope="backup")}
+        self.assertIs(by_name["a.mp4"]["backup_meta"]["recovered"], False)
+        self.assertIs(by_name["b.mp4"]["backup_meta"]["recovered"], True)
+
+    def test_ydkj_qr_dialog_success_callback_only_once(self):
+        """TASK-004：YdkjQrDialog 扫码成功回调一次性防重入，重复完成只触发一次 on_success。"""
+        import app
+        from PySide6.QtWidgets import QApplication
+
+        qapp = QApplication.instance() or QApplication([])
+
+        class _Timer:
+            def __init__(self):
+                self.stopped = 0
+
+            def stop(self):
+                self.stopped += 1
+
+        class _LoginCli:
+            def query_qrcode(self):
+                return ("https://example.invalid/qr?token=T", "T")
+
+            def login_by_qrcode(self, tok):
+                return ("waiting", {})
+
+        class _Pool:
+            def __init__(self):
+                self.cli = _LoginCli()
+                self.added = []
+                self.accounts = {}
+
+            def create_login_client(self):
+                return self.cli
+
+            def add_or_update_client(self, c):
+                self.added.append(c)
+
+        pool = _Pool()
+        calls = []
+        dlg = app.YdkjQrDialog(None, pool, lambda info: calls.append(info))
+        tm = _Timer()
+        dlg._timer = tm
+        try:
+            r1 = dlg._finish({"phone": "test"})
+            r2 = dlg._finish({"phone": "test"})
+            self.assertTrue(r1)
+            self.assertFalse(r2)
+            self.assertEqual(len(calls), 1, "on_success 只能触发一次")
+            self.assertEqual(len(pool.added), 1)
+            self.assertTrue(dlg._completed)
+            self.assertTrue(dlg._stop)
+            self.assertGreaterEqual(tm.stopped, 1)
+        finally:
+            dlg.close()
+            qapp.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -532,6 +532,7 @@ class CameraBackupManager:
         b = int(backup_meta.get("end") or 0)
         key = backup_meta.get("job_key") or self._key(mac, a, b)
         name = backup_meta.get("name") or self.device_name(mac)
+        is_recovered = bool(backup_meta.get("recovered"))
         now_ts = int(time.time())
         final_size = int(res.get("size") or 0)
         cloud_path = res.get("cloud_path") or ""
@@ -570,10 +571,13 @@ class CameraBackupManager:
                 "file_id": file_id,
                 "rapid": bool(res.get("rapid")),
                 "partial": bool(backup_meta.get("partial")),
-                "recovered": True,
+                "recovered": is_recovered,
             }
         )
-        self.log(f"[backup] 崩溃恢复续传完成并入账: {name} {cloud_path}")
+        if is_recovered:
+            self.log(f"[backup] 崩溃恢复续传完成并入账: {name} {cloud_path}")
+        else:
+            self.log(f"[backup] 直传落云完成并入账: {name} {cloud_path}")
 
     # ---------------- 持久化 ----------------
 
@@ -867,14 +871,44 @@ class CameraBackupManager:
 
     @staticmethod
     def split_slice(s0: int, e0: int, slice_sec: int) -> list[tuple[int, int]]:
-        out = []
-        cur = int(s0)
+        """切分 [s0, e0] 为连续无空洞区间；当 slice_sec>=60 且区间超过一片时，
+        首次切分后所有切点对齐到本地零点起的整点时钟网格（如 :00 / :30），
+        避免扫描窗口 ws 每 3 分钟前移导致切片边界整体漂移和重复入队。"""
+        s0 = int(s0)
         e0 = int(e0)
         slice_sec = int(slice_sec)
         if slice_sec <= 0:
             slice_sec = 1800
+        if e0 <= s0:
+            return []
+        if slice_sec < 60 or (e0 - s0) <= slice_sec:
+            out = []
+            cur = s0
+            while cur < e0:
+                nxt = min(cur + slice_sec, e0)
+                out.append((cur, nxt))
+                cur = nxt
+            return out
+
+        def _next_grid(ts: int) -> int:
+            lt = time.localtime(ts)
+            day0 = int(time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, 0, 0, 0, 0, 0, -1)))
+            offset = ts - day0
+            return day0 + (offset // slice_sec + 1) * slice_sec
+
+        out = []
+        cur = s0
+        nxt = _next_grid(cur)
+        if nxt <= cur:
+            nxt = cur + slice_sec
+        first_end = min(e0, nxt)
+        out.append((cur, first_end))
+        cur = first_end
         while cur < e0:
-            nxt = min(cur + slice_sec, e0)
+            nxt = _next_grid(cur)
+            if nxt <= cur:
+                nxt = cur + slice_sec
+            nxt = min(e0, nxt)
             out.append((cur, nxt))
             cur = nxt
         return out
@@ -891,6 +925,47 @@ class CameraBackupManager:
         prio = int(job.get("start") or 0)
         self.q.put((prio, seq, job))
 
+    def _fail_cooldown_seconds(self, rec: dict) -> int:
+        """失败切片退避冷却时长：retry_delay_min × 2^(count-1)，60s 起，30 分钟封顶。"""
+        try:
+            cnt = int((rec or {}).get("count") or 0)
+        except (TypeError, ValueError):
+            cnt = 0
+        try:
+            base = max(60, int(self.cfg.get("retry_delay_min", 3) or 3) * 60)
+        except (TypeError, ValueError):
+            base = 180
+        return int(min(1800, base * (2 ** min(max(cnt - 1, 0), 4))))
+
+    def _in_fail_cooldown(self, mac: str, a: int, b: int, now: float) -> bool:
+        """候选切片是否命中仍在冷却期的失败记录（同 key 或重叠 >=80%）。"""
+        a, b = int(a), int(b)
+        dur = max(1, b - a)
+        with self.lock:
+            items = list((self.state.get("fail") or {}).items())
+        for k, rec in items:
+            if not isinstance(rec, dict):
+                continue
+            parts = str(k).split("|")
+            if len(parts) != 3 or parts[0] != mac:
+                continue
+            try:
+                fa, fb = int(parts[1]), int(parts[2])
+            except (TypeError, ValueError):
+                continue
+            same_key = fa == a and fb == b
+            overlap = max(0, min(b, fb) - max(a, fa))
+            if not same_key and (overlap / float(dur)) < 0.8:
+                continue
+            try:
+                last = float(rec.get("last") or 0)
+            except (TypeError, ValueError):
+                last = 0.0
+            wait = self._fail_cooldown_seconds(rec)
+            if last > 0 and (now - last) < wait:
+                return True
+        return False
+
     def enqueue(self, mac: str, a: int, b: int, force: bool = False, name: str = "") -> bool:
         key = self._key(mac, a, b)
         if not force and key in self._staged_backup_keys():
@@ -902,9 +977,7 @@ class CameraBackupManager:
                 f = self.state["fail"].get(key)
                 if f:
                     # 只要录像还在3天云存储有效期内，绝不放弃：按指数退避(3m→6m→12m→30m封顶)持续重试
-                    cnt = int(f.get("count", 0) or 0)
-                    base_wait = max(60, int(self.cfg.get("retry_delay_min", 3) or 3) * 60)
-                    wait = min(1800, base_wait * (2 ** min(cnt, 4)))
+                    wait = self._fail_cooldown_seconds(f)
                     if f.get("last") and time.time() - int(f["last"]) < wait:
                         return False
             if key in self.queued:
@@ -913,13 +986,24 @@ class CameraBackupManager:
         self._put_job({"key": key, "mac": mac, "start": int(a), "end": int(b), "name": name, "force": bool(force)})
         return True
 
-    def _merged_covered_intervals(self, mac: str, cache: dict) -> list[tuple[int, int]]:
-        """合并该摄像头所有「已落云(done)」与「已缓存待传(pending_uploads)」的区间，用于精确秒级差集。"""
-        merged = cache.get(mac)
+    def _merged_covered_intervals(
+        self, mac: str, cache: dict, include_inflight: bool = True
+    ) -> list[tuple[int, int]]:
+        """合并该摄像头「已落云(done)」+「已缓存待传(pending_uploads)」+（可选）「排队/拉流中(queued/active)」区间。"""
+        cache_key = (mac, bool(include_inflight))
+        merged = cache.get(cache_key)
         if merged is not None:
             return merged
         raw: list[tuple[int, int]] = []
-        for k in list(self.state["done"].keys()):
+        with self.lock:
+            done_keys = list((self.state.get("done") or {}).keys())
+            queued_keys = list(self.queued) if include_inflight else []
+            active_rows = (
+                [(v.get("mac"), v.get("start"), v.get("end")) for v in self.active.values()]
+                if include_inflight
+                else []
+            )
+        for k in done_keys:
             if not k.startswith(mac + "|"):
                 continue
             p = k.split("|")
@@ -939,6 +1023,26 @@ class CameraBackupManager:
                     raw.append((s, e))
             except (IndexError, ValueError):
                 continue
+        if include_inflight:
+            for k in queued_keys:
+                if not str(k).startswith(mac + "|"):
+                    continue
+                p = str(k).split("|")
+                try:
+                    s, e = int(p[1]), int(p[2])
+                    if e > s:
+                        raw.append((s, e))
+                except (IndexError, ValueError):
+                    continue
+            for amac, ast, aed in active_rows:
+                if str(amac or "") != mac:
+                    continue
+                try:
+                    s, e = int(ast), int(aed)
+                    if e > s:
+                        raw.append((s, e))
+                except (TypeError, ValueError):
+                    continue
         raw.sort()
         merged = []
         for s, e in raw:
@@ -946,14 +1050,22 @@ class CameraBackupManager:
                 merged.append((s, e))
             else:
                 merged[-1] = (merged[-1][0], max(merged[-1][1], e))
-        cache[mac] = merged
+        cache[cache_key] = merged
         return merged
 
-    def _uncovered_intervals(self, mac: str, a: int, b: int, cache: dict, min_gap_sec: int = 2) -> list[tuple[int, int]]:
-        """精确秒级差集：返回 [a, b] 中尚未被 done/缓存 覆盖的所有空洞区间（>= min_gap_sec 即补录）。"""
+    def _uncovered_intervals(
+        self,
+        mac: str,
+        a: int,
+        b: int,
+        cache: dict,
+        min_gap_sec: int = 2,
+        include_inflight: bool = True,
+    ) -> list[tuple[int, int]]:
+        """精确秒级差集：返回 [a, b] 中尚未被覆盖的所有空洞区间（>= min_gap_sec 即补录）。"""
         if b <= a:
             return []
-        merged = self._merged_covered_intervals(mac, cache)
+        merged = self._merged_covered_intervals(mac, cache, include_inflight=include_inflight)
         gaps: list[tuple[int, int]] = []
         cur = int(a)
         end = int(b)
@@ -971,9 +1083,16 @@ class CameraBackupManager:
             gaps.append((cur, end))
         return gaps
 
-    def _covered(self, mac: str, a: int, b: int, cache: dict) -> bool:
+    def _covered(self, mac: str, a: int, b: int, cache: dict, include_inflight: bool = True) -> bool:
         """兼容接口：只有 100% 覆盖（无 >=2 秒空洞）才判定已覆盖。"""
-        return len(self._uncovered_intervals(mac, a, b, cache, min_gap_sec=2)) == 0
+        return (
+            len(
+                self._uncovered_intervals(
+                    mac, a, b, cache, min_gap_sec=2, include_inflight=include_inflight
+                )
+            )
+            == 0
+        )
 
     def _disk_guard(self, extra_reserve_bytes: int = 0) -> tuple[bool, str]:
         """全链路防缓存爆炸硬熔断守卫：
@@ -1124,7 +1243,7 @@ class CameraBackupManager:
 
             only = set(cfg.get("devices") or [])
             pending = []
-            queued = segs = n_dev = n_cloud = 0
+            queued = segs = n_dev = n_cloud = cooldown_skipped = 0
             cov_cache = {}
             for d in devs:
                 mac = d.get("mac_id")
@@ -1162,6 +1281,9 @@ class CameraBackupManager:
                                 continue
                             if b - a < 1:
                                 continue
+                            if not force and self._in_fail_cooldown(mac, a, b, now):
+                                cooldown_skipped += 1
+                                continue
                             pending.append((mac, a, b, nm))
 
             if str(cfg.get("order_mode") or "time") == "camera":
@@ -1169,7 +1291,7 @@ class CameraBackupManager:
             else:
                 pending.sort(key=lambda j: (j[1], j[0]))
             for pmac, pa, pb, pnm in pending:
-                if self.enqueue(pmac, pa, pb, name=pnm):
+                if self.enqueue(pmac, pa, pb, force=bool(force), name=pnm):
                     queued += 1
 
             self.last_scan = now
@@ -1179,8 +1301,16 @@ class CameraBackupManager:
             self._ensure_workers()
             self.log(
                 f"[backup] 扫描完成: 摄像头 {n_dev} 台(云存 {n_cloud} 台), {segs} 段录像, 新入队 {queued} 片, 队列 {self.q.qsize()}"
+                + (f", 冷却跳过 {cooldown_skipped} 片" if cooldown_skipped else "")
             )
-            return {"ok": True, "queued": queued, "segments": segs, "devices": n_dev, "devices_cloud": n_cloud}
+            return {
+                "ok": True,
+                "queued": queued,
+                "segments": segs,
+                "devices": n_dev,
+                "devices_cloud": n_cloud,
+                "cooldown_skipped": cooldown_skipped,
+            }
         finally:
             with self.lock:
                 self.scanning = False
@@ -1357,7 +1487,9 @@ class CameraBackupManager:
                     if b - a < 1:
                         continue
                     nslice += 1
-                for ga, gb in self._uncovered_intervals(mac, s0, e0, cov, min_gap_sec=2):
+                for ga, gb in self._uncovered_intervals(
+                    mac, s0, e0, cov, min_gap_sec=2, include_inflight=False
+                ):
                     miss_dur += gb - ga
                     nmiss += max(1, (gb - ga + slice_sec - 1) // slice_sec)
             mbps = per_bps.get(mac) or bps
@@ -1875,6 +2007,7 @@ class CameraBackupManager:
                 lines.put(None)
 
         threading.Thread(target=_pump, daemon=True).start()
+        ok = False
         try:
             while True:
                 try:
@@ -1939,6 +2072,13 @@ class CameraBackupManager:
                     raise RuntimeError(
                         "拉流卡住(180s 无新数据)" if now_t - last_progress > 180 else "拉流超过总时限"
                     )
+            if not os.path.exists(ts_path) or os.path.getsize(ts_path) < 32 * 1024:
+                tail = self._format_ffmpeg_error(errbuf)
+                if errbuf:
+                    self.log(f"[backup] ffmpeg stderr({mac}): {' || '.join(errbuf[-8:])[:600]}")
+                raise RuntimeError(f"下载文件过小或失败: {tail}")
+            ok = True
+            return ts_path, "\n".join(errbuf[-80:])
         finally:
             try:
                 proc.wait(timeout=20)
@@ -1949,13 +2089,13 @@ class CameraBackupManager:
                     pass
             _report_ydkj_delta()
             t_err.join(timeout=3)
-
-        if not os.path.exists(ts_path) or os.path.getsize(ts_path) < 32 * 1024:
-            tail = self._format_ffmpeg_error(errbuf)
-            if errbuf:
-                self.log(f"[backup] ffmpeg stderr({mac}): {' || '.join(errbuf[-8:])[:600]}")
-            raise RuntimeError(f"下载文件过小或失败: {tail}")
-        return ts_path, "\n".join(errbuf[-80:])
+            if not ok:
+                # 暂停/超时/磁盘保护/文件过小等异常退出：进程句柄释放后立即清理半成品 .ts
+                try:
+                    if os.path.exists(ts_path):
+                        os.remove(ts_path)
+                except OSError:
+                    pass
 
     @staticmethod
     def _judge_duration(dur: float, span: int) -> tuple[bool, bool]:

@@ -1,12 +1,22 @@
-# 移动爱家监控备份助手 v1.0.2
+# 移动爱家监控备份助手 v1.0.3
 
-> 开源项目主页：[https://github.com/wasaijichi/CMCC-yidongaijiabeifen-auto](https://github.com/wasaijichi/CMCC-yidongaijiabeifen-auto) · 作者：**Wasaijichi** · [下载最新 v1.0.2 绿色单文件版](https://github.com/wasaijichi/CMCC-yidongaijiabeifen-auto/releases/tag/v1.0.2)
+> 开源项目主页：[https://github.com/wasaijichi/CMCC-yidongaijiabeifen-auto](https://github.com/wasaijichi/CMCC-yidongaijiabeifen-auto) · 作者：**Wasaijichi** · [下载最新 v1.0.3 绿色单文件版](https://github.com/wasaijichi/CMCC-yidongaijiabeifen-auto/releases/tag/v1.0.3)
 
 基于 **PySide6 (Qt 6) Apple macOS Sequoia 极简美学与 2× HiDPI SF Symbols 矢量图标** 打造的全新一体化 Windows 桌面软件：将 **中国移动云盘直传上传/下载** 与 **移动爱家摄像头云回放自动备份** 深度融合，全程走移动云盘个人直传通道（**无需挂载本地磁盘、无需 WinFsp**），针对 **移动云电脑（8H16G / 100Mbps 对等宽带）7×24 小时无人值守挂机** 专项优化，全部默认缓存与配置严格保存在 **软件当前目录 `data\`** 下，开箱即用。
 
 ---
 
-## v1.0.2 更新亮点
+## v1.0.3 更新亮点（长稳挂机关键加固）
+
+- **根治定时扫描重复入队与 3 分钟切点漂移（P0）**：
+  - 去重覆盖纳入正在排队与拉流中的区间（`queued` + `active`），多路摄像头大队列消费期间绝不再重复入队；
+  - 切片切点按本地整点时钟网格对齐（如 30 分钟切片固定落在 `:00` / `:30`，文件名更整齐且彻底消除 3 分钟漂移），并确保跨午夜与短尾片零空洞；
+  - 自动巡检尊重失败切片的指数退避冷却（`3m→6m→12m→24m→30m`，手点「立即扫描/重传」即时放行），告别失败刷屏。
+- **暂停/异常即时清理半成品 `.ts`（P1）**：`_download()` 中途暂停、超时或失败释放句柄后立刻删除未完成 `.ts`，`archive_tmp\` 零僵尸残留。
+- **扫码登录一次性防重入 + 日志口径修正（P2）**：移动爱家/移动云盘扫码弹窗新增原子防重入守卫；严格区分正常异步直传（`直传落云完成并入账` / `recovered=false`）与真实重启恢复（`崩溃恢复续传完成并入账` / `recovered=true`）。
+- **回归测试扩充至 31 项**：新增覆盖扫描去重、整点网格切分、失败冷却、暂停清 `.ts`、扫码防重入与日志区分（**31/31 全绿**）。
+
+## v1.0.2 核心特性回顾
 
 - **Apple macOS Sequoia 视觉重构**：全新圆角矩形品牌图标、自绘 2× HiDPI SF Symbols 矢量图标（`sf_icons.py`）、`#F5F5F7` 浅灰画布、`#EBEBED` 侧栏、`#007AFF` Apple 蓝与浅色控制台日志。
 - **一键智能推荐重构（3 秒看懂）**：合并为单一「实测云盘真实网速」按钮，结果区升级为 **3 张大指标卡片**（每日总录像量 / 崩溃抢救耗时 / 推荐上传限速）+ 2 行白话配置摘要，并增加夜间低码率样本提示。
@@ -98,7 +108,7 @@
 | `token_store.py` | 全便携防覆盖多账号本地凭据存储（`.bak` 保护与防空表覆写） |
 | `providers.py` | 可扩展云盘驱动协议抽象层 |
 | `cloud_fs.py` / `winfspy/` | 可选 WinFsp 挂载盘后端（仅点击挂载时懒加载） |
-| `tests/test_core.py` | 全量离线单元测试（26 项核心回归用例） |
+| `tests/test_core.py` | 全量离线单元测试（31 项核心回归用例） |
 | `build.py` / `移动爱家监控备份助手.spec` | PyInstaller 单文件无控制台 EXE 打包脚本 |
 
 ---
@@ -113,7 +123,7 @@ python -m venv .venv
 # 2. 直接运行源码
 .\.venv\Scripts\python.exe app.py
 
-# 3. 运行全量单元测试（26 项）
+# 3. 运行全量单元测试（31 项）
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 
 # 4. 打包单文件 Windows EXE（产物位于 dist\移动爱家监控备份助手.exe）
