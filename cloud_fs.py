@@ -575,7 +575,7 @@ AUTO_CACHE_MAX_GB = 100.0
 
 
 def load_settings() -> dict:
-    """读 %LOCALAPPDATA%/Cloud139Mount/settings.json（坏了就当空配置）。"""
+    """读便携路径 data/mount_cache/settings.json（即 token_store.APP_DIR/mount_cache/settings.json；坏了就当空配置）。"""
     try:
         with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
             data = json.load(f)

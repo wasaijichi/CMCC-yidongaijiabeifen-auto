@@ -25,6 +25,7 @@ import subprocess
 import threading
 import time
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from typing import Callable, Optional
 
 from direct_transfer import (
@@ -42,6 +43,9 @@ UA = (
     "(KHTML, like Gecko) Chrome/155.0.0.0 Safari/537.36"
 )
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
+BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
+# 云电脑专项：拉流/转封装子进程降低优先级，避免抢占远程桌面 vCPU
+LOW_PRIORITY_CREATE_FLAGS = (CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS) if os.name == "nt" else 0
 _DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 DEFAULT_CONFIG = {
@@ -71,11 +75,13 @@ DEFAULT_CONFIG = {
     "upload_start_hour": 0,           # 定时上传开始小时（0-23）
     "upload_end_hour": 8,             # 定时上传结束小时（0-23，支持跨午夜如 23->7）
     "upload_emergency_pct": 85,       # 非上传时段本地缓存超过此百分比自动临时放行防撑爆（0=关闭）
+    "upload_limit_mbs": 0.0,          # 全局上传限速（MB/s，0=不限速；云电脑推荐预留约25%上行余量）
+    "upload_workers": 2,              # 云盘后台直传并发数（1-4 路，默认 2 路）
     "tmp_dir": "",                    # 自定义临时目录（空=数据目录/archive_tmp）
     "devices": [],                    # 空=全部有云存储的摄像头
     "cloud_keep_days": 30,            # 云盘保留天数（0=永不删除）
     "order_mode": "time",             # time=按最临近过期优先轮转 / camera=按摄像头顺序
-    "workers": 2,                     # 同时拉流转封装并发路数（1-4）
+    "workers": 2,                     # 同时拉流转封装并发路数（1-6）
     "speedtest_url": "https://yun.mcloud.139.com/hongseyunpan/2.43G.zip",
     "speedtest_seconds": 8,
     "speedtest_upload_mb": 40,        # 直传上传测速大小（MB）
@@ -97,7 +103,9 @@ CONFIG_RANGES = {
     "cache_max_gb": (2, 200),
     "min_free_gb": (1, 1024),
     "cloud_keep_days": (0, 365),
-    "workers": (1, 4),
+    "workers": (1, 6),
+    "upload_workers": (1, 4),
+    "upload_limit_mbs": (0.0, 500.0),
     "speedtest_seconds": (3, 30),
     "speedtest_upload_mb": (5, 200),
     "margin_hours": (0, 24),
@@ -231,10 +239,12 @@ def recommend_cache_and_concurrency(
     # 崩溃 crash_h 小时后重启：需要补追的总量、抢救落盘耗时、距离 72h 过期还剩多少小时
     catchup_gb = produce_gb_hour * crash_h
     survival_left_h = max(1.0, r_days * 24.0 - crash_h)
+    # 云电脑专项：推荐上传限速为输入上行的 75%，预留约 25% 给远程桌面与 TCP ACK
+    upload_limit_mbs = round(max(1.0, float(up_mbs or 0.0) * 0.75), 1)
     # 实际拉流受限于每路 ~6MB/s × workers 与总下行
-    by_down = max(1, min(4, int(eff_down / 6.0) or 1))
-    by_up = max(1, min(4, int(eff_up / 3.0) + 1))
-    workers = max(1, min(4, cams, by_down, max(by_up, 2 if crash_h >= 12 else 1)))
+    by_down = max(1, min(6, int(eff_down / 6.0) or 1))
+    by_up = max(1, min(6, int(eff_up / 3.0) + 1))
+    workers = max(1, min(6, cams, by_down, max(by_up, 2 if crash_h >= 12 else 1)))
     real_pull_mbs = min(eff_down, workers * 6.0)
     catchup_dl_hours = (catchup_gb * 1024.0) / max(0.1, real_pull_mbs * 3600.0)
 
@@ -258,28 +268,28 @@ def recommend_cache_and_concurrency(
                 if up_win_h < 24
                 else f"（有效上行 {eff_up:.2f} MB/s < 总产流 {produce_mbs:.2f} MB/s，需升级上行宽带、减少摄像头或降画质）"
             )
-            summary = f"⚠ 严重警告：日上传能力({daily_upload_cap_gb:.1f} GB) 不足日产录像({produce_gb_day:.1f} GB)！{extra_hint}"
+            summary = f"严重警告：日上传能力({daily_upload_cap_gb:.1f} GB) 不足日产录像({produce_gb_day:.1f} GB)！{extra_hint}"
         else:
-            summary = f"⚠ 严重警告：有效下行 {eff_down:.2f} MB/s 小于总产流 {produce_mbs:.2f} MB/s，无法追上录像产出！"
+            summary = f"严重警告：有效下行 {eff_down:.2f} MB/s 小于总产流 {produce_mbs:.2f} MB/s，无法追上录像产出！"
         raw_cache_gb = max(catchup_gb, sched_need_gb, produce_gb_day)
     elif catchup_dl_hours >= survival_left_h * 0.7:
         level = "warn"
         summary = (
-            f"⚡ 抢救窗口偏紧：若崩溃 {crash_h} 小时才发现，需补追 {catchup_gb:.1f} GB（拉盘约 {catchup_dl_hours:.1f}h，"
+            f"抢救窗口偏紧：若崩溃 {crash_h} 小时才发现，需补追 {catchup_gb:.1f} GB（拉盘约 {catchup_dl_hours:.1f}h，"
             f"剩余保命期 {survival_left_h:.0f}h），建议开足拉流并发并预留充足本地缓存池。"
         )
         raw_cache_gb = max(rescue_burst_gb, sched_need_gb, produce_gb_hour * 12.0)
     elif up_ratio < 1.5:
         level = "warn"
         summary = (
-            f"⚡ 上行余量偏紧（日可传 {daily_upload_cap_gb:.1f} GB ≈ 日产的 {up_ratio:.2f} 倍）："
+            f"上行余量偏紧（日可传 {daily_upload_cap_gb:.1f} GB ≈ 日产的 {up_ratio:.2f} 倍）："
             f"崩溃 {crash_h}h 补追 {catchup_gb:.1f} GB 仅需 {catchup_dl_hours:.1f}h 即可抢救落盘，建议按推荐调大崩溃保护缓存池兜底。"
         )
         raw_cache_gb = max(rescue_burst_gb, sched_need_gb, produce_gb_hour * 12.0)
     else:
         level = "ok"
         summary = (
-            f"✅ 配置充裕（日产 {produce_gb_day:.1f} GB · 日可传 {daily_upload_cap_gb:.1f} GB = {up_ratio:.2f} 倍余量）："
+            f"配置充裕（日产 {produce_gb_day:.1f} GB · 日可传 {daily_upload_cap_gb:.1f} GB = {up_ratio:.2f} 倍余量）："
             f"即使软件崩溃 {crash_h} 小时后才发现，重启约 {catchup_dl_hours:.1f} 小时即可全部抢救落本地缓存（距过期仍余 {survival_left_h:.0f}h），稳保一秒不漏！"
         )
         raw_cache_gb = max(rescue_burst_gb, sched_need_gb, produce_gb_hour * 6.0 + 4.0)
@@ -314,12 +324,14 @@ def recommend_cache_and_concurrency(
         "workers": workers,
         "slice_min": 30,
         "safe_minutes": 5,
+        "upload_limit_mbs": upload_limit_mbs,
         "tmp_max_gb": tmp_max_gb,
         "cache_max_gb": cache_max_gb,
         "min_free_gb": min_free_gb,
         "disk_warning": disk_warning,
         "reasons": {
             "workers": f"按 {eff_down:.1f} MB/s 有效下行与 {cams} 台摄像头匹配，推荐 {workers} 路并发（补追 {catchup_gb:.1f} GB 仅需约 {catchup_dl_hours:.1f}h）",
+            "upload_limit_mbs": f"按有效上行 {float(up_mbs or 0.0):.1f} MB/s 的 75% 限速 → 预留约 25% 上行给云电脑远程桌面与 TCP ACK",
             "tmp_max_gb": f"{workers} 路拉流封装双份缓冲及补拉冗余 → 推荐 {tmp_max_gb} GB",
             "cache_max_gb": (
                 f"需兜住定时非上传({idle_upload_h}h={sched_need_gb:.1f} GB)与崩溃 {crash_h}h 抢救峰值 → 推荐 {cache_max_gb} GB"
@@ -436,11 +448,23 @@ class CameraBackupManager:
         self._day_warn_ts = 0.0
         self._day_next_try = 0.0
         self._last_repair = 0.0
-        # 绑定崩溃恢复后的回写回调、已归档查询与定时上传窗口门禁
+        # 绑定崩溃恢复后的回写回调、真实 401 通知、已归档查询与定时上传窗口门禁
         if self.transfer.on_backup_recovered_done is None:
             self.transfer.on_backup_recovered_done = self.mark_recovered_upload_done
+        if getattr(self.transfer, "on_cloud_auth_lost", None) is None:
+            self.transfer.on_cloud_auth_lost = self._on_cloud_auth_lost
         self.transfer.is_backup_done = self.is_job_done
         self.transfer.backup_upload_gate = self.check_backup_upload_allowed
+        try:
+            if hasattr(self.transfer, "set_upload_limit_mbs"):
+                self.transfer.set_upload_limit_mbs(float(self.cfg.get("upload_limit_mbs", 0.0) or 0.0))
+        except Exception:
+            pass
+        try:
+            if hasattr(self.transfer, "set_max_workers"):
+                self.transfer.set_max_workers(int(self.cfg.get("upload_workers", 2) or 2))
+        except Exception:
+            pass
 
     def is_job_done(self, job_key: str) -> bool:
         with self.lock:
@@ -491,10 +515,18 @@ class CameraBackupManager:
                 out.add(jk)
         return out
 
+    def _on_cloud_auth_lost(self, msg: str = ""):
+        """直传引擎后台上传真正遇到移动云盘 401/TokenExpiredError 时的回调。"""
+        self.cloud_auth_lost = True
+        self.last_error = f"移动云盘登录已失效，请重新登录: {str(msg)[:120]}"
+
     def mark_recovered_upload_done(self, backup_meta: dict, res: dict):
         """崩溃重启自动续传完成后，将监控录像回写到 archive_state.json 与归档日志。"""
         if not backup_meta:
             return
+        self.cloud_auth_lost = False
+        if "移动云盘登录" in (self.last_error or ""):
+            self.last_error = ""
         mac = backup_meta.get("mac") or ""
         a = int(backup_meta.get("start") or 0)
         b = int(backup_meta.get("end") or 0)
@@ -655,6 +687,15 @@ class CameraBackupManager:
                     if lo is not None:
                         v = max(lo, min(hi, v))
                     new_cfg[k] = v
+                elif isinstance(DEFAULT_CONFIG[k], float):
+                    try:
+                        v = float(v)
+                    except (TypeError, ValueError):
+                        continue
+                    lo, hi = CONFIG_RANGES.get(k, (None, None))
+                    if lo is not None:
+                        v = max(lo, min(hi, v))
+                    new_cfg[k] = max(0.0, round(v, 2))
                 elif isinstance(DEFAULT_CONFIG[k], str):
                     if not isinstance(v, str):
                         continue
@@ -679,6 +720,16 @@ class CameraBackupManager:
 
             self.cfg = new_cfg
             self._save_cfg()
+            try:
+                if hasattr(self.transfer, "set_upload_limit_mbs"):
+                    self.transfer.set_upload_limit_mbs(float(self.cfg.get("upload_limit_mbs", 0.0) or 0.0))
+            except Exception:
+                pass
+            try:
+                if hasattr(self.transfer, "set_max_workers"):
+                    self.transfer.set_max_workers(int(self.cfg.get("upload_workers", 2) or 2))
+            except Exception:
+                pass
             td = (self.cfg.get("tmp_dir") or "").strip()
             if td:
                 try:
@@ -1208,14 +1259,23 @@ class CameraBackupManager:
                     continue
                 cmd = [
                     ff, "-hide_banner", "-loglevel", "error",
+                    "-threads", "2",
+                    *self._ffmpeg_hls_input_args(url),
                     "-user_agent", UA, "-referer", "https://video.komect.com/",
                     "-rw_timeout", "15000000",
                     "-i", url,
                     "-map", "0:v:0", "-map", "0:a:0?",
                     "-c", "copy", "-t", "10",
+                    "-threads", "2",
                     "-f", "mpegts", "-y", sample_ts,
                 ]
-                subprocess.run(cmd, capture_output=True, timeout=35, creationflags=CREATE_NO_WINDOW)
+                subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    timeout=35,
+                    creationflags=LOW_PRIORITY_CREATE_FLAGS,
+                    env=self._ffmpeg_clean_env(),
+                )
                 if os.path.isfile(sample_ts):
                     sz = os.path.getsize(sample_ts)
                     _, _, dur = self._probe_video_codec(sample_ts)
@@ -1684,6 +1744,55 @@ class CameraBackupManager:
 
     # ---------------- 下载 / 转封装 / 直传上传 ----------------
 
+    @staticmethod
+    def _ffmpeg_clean_env() -> dict:
+        """剥离代理环境变量，与 ydkj_core / yun139_client 保持一致强制直连。"""
+        env = dict(os.environ)
+        for k in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"):
+            env.pop(k, None)
+        return env
+
+    @staticmethod
+    def _ffmpeg_hls_input_args(url: str) -> list[str]:
+        """兼容 FFmpeg 8/9（imageio-ffmpeg v9.x gnutls 构建默认开启 tls_verify 与 extension_picky）。"""
+        args = [
+            "-extension_picky", "0",
+            "-allowed_extensions", "ALL",
+            "-seg_max_retry", "3",
+        ]
+        if (url or "").strip().lower().startswith("https://"):
+            args += ["-tls_verify", "0"]
+        return args
+
+    @staticmethod
+    def _format_ffmpeg_error(errbuf: list[str]) -> str:
+        """提取真正的 ffmpeg 根因报错（避免长签名 URL 把前面的 TLS/HTTP 错误挤出截断窗口）。"""
+        cleaned: list[str] = []
+        for raw in errbuf[-16:]:
+            s = (raw or "").strip()
+            if not s:
+                continue
+            # 脱敏并缩短超长 URL，保留域名与路径前缀以便定位节点
+            s = re.sub(r"https?://([^/\s]+)/[^\s]*", r"https://\1/...", s)
+            cleaned.append(s)
+        if not cleaned:
+            return "无 stderr 输出"
+        key_lines = [
+            s for s in cleaned
+            if any(
+                k in s.lower()
+                for k in (
+                    "tls", "ssl", "certificate", "http error", "server returned",
+                    "403", "404", "500", "502", "503", "refused", "reset",
+                    "timed out", "invalid", "i/o error", "failed", "error",
+                )
+            )
+            and not s.startswith("Error opening input file ")
+            and s != "Error opening input files"
+        ]
+        picked = key_lines[-4:] if key_lines else cleaned[-4:]
+        return " | ".join(picked)[:300]
+
     def _download(self, job: dict, idx: int = 0) -> tuple[str, str]:
         mac, a, b = job["mac"], job["start"], job["end"]
         # 前后各留 overlap_sec(默认2秒) 重叠，确保关键帧(GOP)对齐，切片衔接处一秒不缺！
@@ -1701,7 +1810,9 @@ class CameraBackupManager:
         dur = max(1, b - a)
         cmd = [
             ff, "-hide_banner", "-loglevel", "info",
+            "-threads", "2",
             "-progress", "pipe:1", "-nostats",
+            *self._ffmpeg_hls_input_args(url),
             "-user_agent", UA, "-referer", "https://video.komect.com/",
             "-analyzeduration", "3000000", "-probesize", "3000000",
             "-reconnect", "1", "-reconnect_streamed", "1",
@@ -1712,10 +1823,15 @@ class CameraBackupManager:
             "-c", "copy",
             "-t", str(dur + ov * 2 + 4),
             "-avoid_negative_ts", "make_zero",
+            "-threads", "2",
             "-f", "mpegts", "-y", ts_path,
         ]
         proc = subprocess.Popen(
-            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=CREATE_NO_WINDOW
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            creationflags=LOW_PRIORITY_CREATE_FLAGS,
+            env=self._ffmpeg_clean_env(),
         )
         errbuf: list[str] = []
         last_progress = time.time()
@@ -1788,7 +1904,7 @@ class CameraBackupManager:
                 if self._stop or self.cfg.get("paused") or (not self.cfg.get("enabled") and not job.get("force")):
                     proc.kill()
                     raise RuntimeError("已暂停")
-                # 拉流中途每 5 秒紧急核查磁盘余量，杜绝异常码率或并发写爆磁盘
+                # 拉流中途每 5 秒紧急核查磁盘余量 + 临时目录缓存预算，杜绝异常码率或并发写爆磁盘
                 now_t = time.time()
                 if now_t - last_disk_chk >= 5.0:
                     last_disk_chk = now_t
@@ -1802,6 +1918,17 @@ class CameraBackupManager:
                             )
                     except OSError:
                         pass
+                    tmp_cap_b = float(self.cfg.get("tmp_max_gb", 5) or 5) * (1 << 30)
+                    if tmp_cap_b > 0:
+                        _, tmp_now = self.tmp_usage()
+                        if tmp_now > tmp_cap_b * 1.25:
+                            self.cleanup_tmp(force=False)
+                            _, tmp_now = self.tmp_usage()
+                            if tmp_now > tmp_cap_b * 1.25:
+                                proc.kill()
+                                raise RuntimeError(
+                                    f"拉流临时目录已严重超限({tmp_now / float(1 << 30):.1f}GB > 上限 {self.cfg.get('tmp_max_gb', 5)}GB×1.25)，已紧急中止当前拉流"
+                                )
                 if now_t - last_progress > 180:
                     sz = os.path.getsize(ts_path) if os.path.exists(ts_path) else 0
                     if sz > last_sz + 65536:
@@ -1824,7 +1951,9 @@ class CameraBackupManager:
             t_err.join(timeout=3)
 
         if not os.path.exists(ts_path) or os.path.getsize(ts_path) < 32 * 1024:
-            tail = " | ".join(errbuf[-4:])[-300:]
+            tail = self._format_ffmpeg_error(errbuf)
+            if errbuf:
+                self.log(f"[backup] ffmpeg stderr({mac}): {' || '.join(errbuf[-8:])[:600]}")
             raise RuntimeError(f"下载文件过小或失败: {tail}")
         return ts_path, "\n".join(errbuf[-80:])
 
@@ -1879,19 +2008,19 @@ class CameraBackupManager:
         vcodec, acodec, _ = self._probe_video_codec(ts_path)
         if acodec in ("pcm_alaw", "pcm_mulaw", "pcm_s16le", "pcm_s16be"):
             cmd = [
-                ff, "-hide_banner", "-loglevel", "error", "-i", ts_path,
+                ff, "-hide_banner", "-loglevel", "error", "-threads", "2", "-i", ts_path,
                 "-map", "0:v:0", "-map", "0:a:0?",
                 "-c:v", "copy", "-c:a", "aac", "-b:a", "64k", "-ar", "44100", "-ac", "1",
             ]
         else:
             cmd = [
-                ff, "-hide_banner", "-loglevel", "error", "-i", ts_path,
+                ff, "-hide_banner", "-loglevel", "error", "-threads", "2", "-i", ts_path,
                 "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy",
             ]
         if vcodec == "hevc":
             cmd += ["-tag:v", "hvc1"]
-        cmd += ["-movflags", "+faststart", "-f", "mp4", "-y", mp4_path]
-        p = subprocess.run(cmd, capture_output=True, timeout=900, creationflags=CREATE_NO_WINDOW)
+        cmd += ["-threads", "2", "-movflags", "+faststart", "-f", "mp4", "-y", mp4_path]
+        p = subprocess.run(cmd, capture_output=True, timeout=900, creationflags=LOW_PRIORITY_CREATE_FLAGS)
         if p.returncode != 0 or not os.path.exists(mp4_path) or os.path.getsize(mp4_path) < 32 * 1024:
             err = (p.stderr or b"").decode("utf-8", "replace")[-300:]
             raise RuntimeError(f"转封装失败: {err}")
@@ -2090,11 +2219,20 @@ class CameraBackupManager:
             return False
         except Exception as exc:
             msg = str(exc)[:300]
-            low = msg.lower()
-            if isinstance(exc, TokenExpiredError) or "401" in msg:
+            if isinstance(exc, TokenExpiredError) or (
+                isinstance(exc, Yun139Error) and (exc.http_status == 401 or str(exc.code) == "401")
+            ):
                 self.cloud_auth_lost = True
                 self.last_error = f"移动云盘登录已失效，请重新登录: {msg[:120]}"
-            elif any(k in msg for k in ("登录", "未授权", "1009", "1014", "1007")) or "token" in low:
+            elif (
+                not isinstance(exc, Yun139Error)
+                and not msg.startswith(("下载文件过小或失败", "转封装失败", "拉流"))
+                and (
+                    re.search(r"code\s*=\s*(?:1007|1009|1014)\b", msg, re.I)
+                    or any(k in msg for k in ("未登录", "登录已失效", "登录失效", "未授权"))
+                    or re.search(r"token\s*(?:失效|过期|无效|invalid|expired)", msg, re.I)
+                )
+            ):
                 self.auth_lost = True
                 self.last_error = f"移动爱家登录已失效: {msg[:120]}"
             if msg == "已暂停":
@@ -2298,42 +2436,88 @@ class CameraBackupManager:
     # ---------------- 直传带宽测速 ----------------
 
     def _speedtest_upload(self) -> float:
+        """并发直传测速：使用随机字节 + bypass_limiter，仅按纯 HTTP PUT 阶段墙钟耗时计算聚合速率。"""
         target = self.resolve_target()
         if not target:
             raise RuntimeError("请先登录移动云盘账号")
         mb = max(5, min(200, int(self.cfg.get("speedtest_upload_mb") or 40)))
-        tmp_path = os.path.join(self.tmp_dir, f"_speedtest_{int(time.time())}.bin")
-        chunk = os.urandom(1024 * 1024)
-        file_id = ""
+        cfg_workers = max(1, min(4, int(self.cfg.get("upload_workers", 2) or 2)))
+        lanes = max(1, min(2, cfg_workers))
+        lane_mb = max(20, min(25, int(round(float(mb) / lanes)) or 20))
+        stamp = f"{int(time.time())}_{time.time_ns()}"
+        tmp_paths: list[str] = []
+        file_ids: list[str] = []
+        results: list[dict] = []
+        errors: list[Exception] = []
         try:
-            with open(tmp_path, "wb") as f:
-                for _ in range(mb):
-                    f.write(chunk)
-            t0 = time.time()
-            res = self.transfer.upload_file_sync(
-                local_path=tmp_path,
-                cloud_dir_path="/_speedtest",
-                cloud_name=os.path.basename(tmp_path),
-                account=target["account"],
-                scope="backup",
-                overwrite_mode="overwrite",
+            for i in range(lanes):
+                p = os.path.join(
+                    self.tmp_dir,
+                    f"_speedtest_{stamp}_{i}_{os.urandom(3).hex()}.bin",
+                )
+                with open(p, "wb") as f:
+                    remain = lane_mb * 1024 * 1024
+                    while remain > 0:
+                        n = min(1024 * 1024, remain)
+                        f.write(os.urandom(n))
+                        remain -= n
+                tmp_paths.append(p)
+
+            def _one(path: str) -> dict:
+                return self.transfer.upload_file_sync(
+                    local_path=path,
+                    cloud_dir_path="/_speedtest",
+                    cloud_name=os.path.basename(path),
+                    account=target["account"],
+                    scope="backup",
+                    overwrite_mode="overwrite",
+                    bypass_limiter=True,
+                )
+
+            with ThreadPoolExecutor(max_workers=lanes) as pool:
+                futs = [pool.submit(_one, p) for p in tmp_paths]
+                for fut in futs:
+                    try:
+                        r = fut.result()
+                        results.append(r)
+                        fid = r.get("file_id") or ""
+                        if fid:
+                            file_ids.append(fid)
+                    except Exception as exc:
+                        errors.append(exc)
+            if errors:
+                raise errors[0]
+            starts = []
+            ends = []
+            total_bytes = 0
+            for r in results:
+                ps = float(r.get("put_started") or 0.0)
+                pf = float(r.get("put_finished") or 0.0)
+                if ps > 0.0 and pf >= ps:
+                    starts.append(ps)
+                    ends.append(pf)
+                total_bytes += int(r.get("size") or 0)
+            if not starts or not ends or total_bytes <= 0:
+                raise RuntimeError("测速上传未获得有效 PUT 阶段耗时（可能触发秒传或未真实传输）")
+            wall = max(0.001, max(ends) - min(starts))
+            mbps = round(total_bytes / wall / 1048576.0, 2)
+            self.log(
+                f"[backup] 移动云盘直传上传测速: 纯传输聚合速率 {mbps:.2f} MB/s · "
+                f"换算带宽 {mbps * 8.0:.1f} Mbps · {lanes} 路 × {lane_mb} MB · 纯 PUT {wall:.2f}s"
             )
-            el = max(0.5, time.time() - t0)
-            file_id = res.get("file_id") or ""
-            mbps = round(mb / el, 2)
-            self.log(f"[backup] 移动云盘直传上传测速: {mbps:.2f} MB/s ({mb} MB / {el:.1f}s)")
             return mbps
         finally:
-            if file_id:
+            if file_ids:
                 try:
-                    target["client"].trash([file_id])
+                    target["client"].trash(file_ids)
                 except Exception:
                     pass
-            try:
-                if os.path.exists(tmp_path):
-                    os.remove(tmp_path)
-            except OSError:
-                pass
+            for p in tmp_paths:
+                try:
+                    if os.path.exists(p):
+                        os.remove(p)
+                except OSError:
+                    pass
 
     def speedtest(self, do_upload: bool = True) -> dict:
         if self.speed.get("running"):
@@ -2403,8 +2587,12 @@ class CameraBackupManager:
                 for v in self.active.values()
             }
         try:
-            for fn in os.listdir(self.tmp_dir):
-                p = os.path.join(self.tmp_dir, fn)
+            names = os.listdir(self.tmp_dir)
+        except OSError:
+            names = []
+        for fn in names:
+            p = os.path.join(self.tmp_dir, fn)
+            try:
                 if not os.path.isfile(p):
                     continue
                 if any(fn.startswith(pref) for pref in active_prefixes if pref):
@@ -2420,8 +2608,9 @@ class CameraBackupManager:
                     freed += st.st_size
                 else:
                     files.append((st.st_mtime, st.st_size, p))
-        except OSError:
-            pass
+            except OSError:
+                # 单文件被占用/已消失不应中断整轮孤儿清理
+                continue
         cap = int(float(self.cfg.get("tmp_max_gb", 5) or 5) * (1 << 30))
         total = sum(sz for _, sz, _ in files)
         if cap > 0 and total > cap:
@@ -2607,6 +2796,31 @@ class CameraBackupManager:
                     return
                 time.sleep(1)
 
+    def _estimate_job_reserve(self, job: dict) -> int:
+        """按切片实际时长与摄像头码率估算落盘体积（不再做 600MB 硬截断）。"""
+        est_sec = max(1, int(job.get("end") or 0) - int(job.get("start") or 0))
+        bps_est, per_bps, _src = self._bitrate_estimate()
+        cam_bps = per_bps.get(job.get("mac") or "", bps_est)
+        return max(32 << 20, int(est_sec * cam_bps))
+
+    def _reserve_job_space(self, job: dict, idx: int) -> tuple[bool, str]:
+        """原子预留本次切片在途空间；若单切片估算体积本身超过 cache_max_gb，
+        允许在缓存池与在途预留均为空时至少放行 1 个切片，避免永久死锁。"""
+        reserve_b = self._estimate_job_reserve(job)
+        cap_b = max(1, int(self.cfg.get("cache_max_gb", 10) or 10)) * (1 << 30)
+        with self.lock:
+            extra = reserve_b
+            if reserve_b >= cap_b:
+                cinfo = self.transfer.cache_summary()
+                staged = int(cinfo.get("staged_bytes", 0) or 0)
+                other_reserved = sum(v for k, v in self._inflight_reserve.items() if k != idx)
+                if staged == 0 and other_reserved == 0:
+                    extra = max(1, cap_b - 1)
+            ok_disk, disk_msg = self._disk_guard(extra_reserve_bytes=extra)
+            if ok_disk:
+                self._inflight_reserve[idx] = reserve_b
+        return ok_disk, disk_msg
+
     def _work_loop(self, idx: int = 0):
         while not self._stop:
             with self._wlock:
@@ -2632,14 +2846,7 @@ class CameraBackupManager:
                 time.sleep(2)
                 continue
             # 原子预留本次切片的估算空间，避免多个拉流线程同时放行突破 cache_max_gb 上限
-            est_sec = max(1, int(job.get("end") or 0) - int(job.get("start") or 0))
-            bps_est, per_bps, _src = self._bitrate_estimate()
-            cam_bps = per_bps.get(job.get("mac") or "", bps_est)
-            reserve_b = max(32 << 20, min(600 << 20, int(est_sec * cam_bps)))
-            with self.lock:
-                ok_disk, disk_msg = self._disk_guard(extra_reserve_bytes=reserve_b)
-                if ok_disk:
-                    self._inflight_reserve[idx] = reserve_b
+            ok_disk, disk_msg = self._reserve_job_space(job, idx)
             if not ok_disk:
                 self.last_error = disk_msg
                 self._put_job(job)
@@ -2659,7 +2866,7 @@ class CameraBackupManager:
                     pass
 
     def _ensure_workers(self):
-        want = max(1, min(4, int(self.cfg.get("workers", 2) or 1)))
+        want = max(1, min(6, int(self.cfg.get("workers", 2) or 1)))
         with self._wlock:
             for i in range(want):
                 t = self._workers.get(i)

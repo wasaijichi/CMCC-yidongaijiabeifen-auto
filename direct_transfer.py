@@ -46,13 +46,79 @@ class TransferCancelled(Exception):
     """任务被用户主动取消。"""
 
 
-class _FileSlice:
-    """分片流式读取器：按小块喂给 requests.put，并即时响应暂停/取消。"""
+class _UploadRateLimiter:
+    """线程安全的全局共享上传令牌桶限速器（多分片/多后台上传线程共享同一配额）。
 
-    def __init__(self, fh, remaining: int, on_bytes: Optional[Callable[[int], None]] = None):
+    - ``set_limit_mbs(mb_per_sec)``：设置全局上传上限（MB/s），``<= 0`` 表示不限速；
+    - ``acquire(nbytes, check_interrupt)``：按平滑令牌桶节奏消费字节，单次 sleep 步长
+      不超过 0.1s，并在每个步长前调用 ``check_interrupt``，保证暂停/取消可即时响应。
+    """
+
+    def __init__(self, limit_mbs: float = 0.0):
+        self._lock = threading.Lock()
+        self._rate_bps = 0.0
+        self._next_ts = 0.0
+        self.set_limit_mbs(limit_mbs)
+
+    def set_limit_mbs(self, mb_per_sec: float):
+        try:
+            val = float(mb_per_sec or 0.0)
+        except (TypeError, ValueError):
+            val = 0.0
+        rate = max(0.0, val) * 1024.0 * 1024.0
+        with self._lock:
+            self._rate_bps = rate
+            self._next_ts = 0.0
+
+    @property
+    def limit_mbs(self) -> float:
+        with self._lock:
+            return self._rate_bps / (1024.0 * 1024.0)
+
+    def acquire(self, nbytes: int, check_interrupt: Optional[Callable[[], None]] = None):
+        n = int(nbytes or 0)
+        if n <= 0:
+            return
+        while True:
+            with self._lock:
+                rate = self._rate_bps
+                if rate <= 0:
+                    return
+                now = time.monotonic()
+                if self._next_ts < now - 1.0:
+                    self._next_ts = now
+                start = max(now, self._next_ts)
+                self._next_ts = start + n / rate
+                deadline = self._next_ts
+            while True:
+                if check_interrupt is not None:
+                    check_interrupt()
+                with self._lock:
+                    if self._rate_bps <= 0:
+                        return
+                now = time.monotonic()
+                remain = deadline - now
+                if remain <= 0:
+                    return
+                time.sleep(min(0.1, remain))
+
+
+class _FileSlice:
+    """分片流式读取器：按小块喂给 requests.put，并即时响应暂停/取消与全局限速。"""
+
+    def __init__(
+        self,
+        fh,
+        remaining: int,
+        on_bytes: Optional[Callable[[int], None]] = None,
+        limiter: Optional[_UploadRateLimiter] = None,
+        check_interrupt: Optional[Callable[[], None]] = None,
+    ):
         self.fh = fh
         self.remaining = int(remaining)
         self.on_bytes = on_bytes
+        self.limiter = limiter
+        self.check_interrupt = check_interrupt
         self._pending_exc: Optional[Exception] = None
 
     def read(self, size: int = -1) -> bytes:
@@ -64,6 +130,8 @@ class _FileSlice:
         n = self.remaining if (size is None or size < 0) else min(size, self.remaining)
         data = self.fh.read(n)
         self.remaining -= len(data)
+        if self.limiter is not None and data:
+            self.limiter.acquire(len(data), check_interrupt=self.check_interrupt)
         if self.on_bytes is not None and data:
             try:
                 self.on_bytes(len(data))
@@ -706,6 +774,25 @@ class TransferBoard:
             t["updated"] = time.time()
             return True
 
+    def request_pause_preserve(self, tid: int) -> bool:
+        """将任意未完成任务转为暂停并保留断点/缓存（用于监控备份防丢保护）。"""
+        with self._lock:
+            t = self._tasks.get(tid)
+            if not t or t["state"] in ("done", "cancelled"):
+                return False
+            t["cancel_flag"] = False
+            t["pause_flag"] = True
+            t["state"] = "paused"
+            t["error"] = ""
+            t["note"] = "已暂停（保留本地缓存与断点）"
+            t["updated"] = time.time()
+            return True
+
+    def has_active_tasks(self) -> bool:
+        """是否存在排队/进行中的传输任务（用于云电脑防休眠判定）。"""
+        with self._lock:
+            return any(t["state"] in ("queued", "active") for t in self._tasks.values())
+
     def request_resume(self, tid: int) -> bool:
         with self._lock:
             t = self._tasks.get(tid)
@@ -859,7 +946,7 @@ class DirectTransferEngine:
 
     # 孤儿监控缓存文件名格式：cam__<dev>__<YYYY-MM-DD>__<HHMM-HHMM或HHMMSS-HHMMSS>__<mac>_<a>_<b>.mp4
     _ORPHAN_RE = re.compile(
-        r"^cam__(?P<dev>.+?)__(?P<day>\d{4}-\d{2}-\d{2})__(?P<span_name>\d{4,6}-\d{4,6})__(?P<mac>[^_]+)_(?P<a>\d+)_(?P<b>\d+)\.mp4$"
+        r"^cam__(?P<dev>.+?)__(?P<day>\d{4}-\d{2}-\d{2})__(?P<span_name>\d{4,6}-\d{4,6})__(?P<mac>.+?)_(?P<a>\d+)_(?P<b>\d+)\.mp4$"
     )
 
     def __init__(
@@ -876,6 +963,7 @@ class DirectTransferEngine:
         self.client_getter = client_getter
         self.log_cb = log_cb or (lambda msg: log.info("%s", msg))
         self.on_backup_recovered_done = on_backup_recovered_done
+        self.on_cloud_auth_lost: Optional[Callable[[str], None]] = None
 
         self.staging_dir = os.path.join(data_dir, "pending_uploads")
         os.makedirs(self.staging_dir, exist_ok=True)
@@ -893,27 +981,64 @@ class DirectTransferEngine:
         self._deferred_deletes: set[str] = set()  # 偶发文件锁占用时延后自动补删，防缓存堆积
         self._jobs_lock = threading.RLock()
         self._active_jkeys: set[str] = set()
+        self._running_jkeys: set[str] = set()
+        self._rate_limiter = _UploadRateLimiter(0.0)
+        self.upload_limit_mbs = 0.0
         self.backup_upload_gate: Optional[Callable[[], tuple[bool, str]]] = None
         self.is_backup_done: Optional[Callable[[str], bool]] = None
         self._force_backup_upload = False
         self._stop = False
         self._workers: list[threading.Thread] = []
-        self._max_workers = max(1, min(4, int(max_workers)))
-        self._start_workers()
+        self._workers_lock = threading.RLock()
+        self._workers_cv = threading.Condition()
+        self._active_jobs = 0
+        self.max_workers = max(1, min(4, int(max_workers)))
+        self._max_workers = self.max_workers
+        self._start_workers(self.max_workers)
 
-    def _start_workers(self):
-        for i in range(self._max_workers):
-            th = threading.Thread(
-                target=self._worker_loop,
-                args=(i,),
-                daemon=True,
-                name=f"direct-xfer-{i}",
-            )
-            th.start()
-            self._workers.append(th)
+    def set_max_workers(self, n: int):
+        """运行时动态调整上传/下载工作并发上限（1-4）；通过并发闸门安全增减，不丢失账本与任务。"""
+        try:
+            val = int(n)
+        except (TypeError, ValueError):
+            val = 1
+        val = max(1, min(4, val))
+        with self._workers_lock:
+            self.max_workers = val
+            self._max_workers = val
+        self._start_workers(val)
+        with self._workers_cv:
+            self._workers_cv.notify_all()
+        return self.max_workers
+
+    def set_upload_limit_mbs(self, mb_per_sec: float):
+        """动态设置全局上传限速（MB/s），<=0 表示不限速；所有上传线程共享同一令牌桶。"""
+        try:
+            val = max(0.0, float(mb_per_sec or 0.0))
+        except (TypeError, ValueError):
+            val = 0.0
+        self.upload_limit_mbs = val
+        self._rate_limiter.set_limit_mbs(val)
+
+    def _start_workers(self, count: Optional[int] = None):
+        target = self.max_workers if count is None else max(1, min(4, int(count)))
+        with self._workers_lock:
+            self._workers = [th for th in self._workers if th.is_alive()]
+            while len(self._workers) < target and not self._stop:
+                idx = len(self._workers)
+                th = threading.Thread(
+                    target=self._worker_loop,
+                    args=(idx,),
+                    daemon=True,
+                    name=f"direct-xfer-{idx}",
+                )
+                th.start()
+                self._workers.append(th)
 
     def stop(self):
         self._stop = True
+        with self._workers_cv:
+            self._workers_cv.notify_all()
         self.journal.flush()
         self.board.stats.flush()
 
@@ -1117,6 +1242,7 @@ class DirectTransferEngine:
         tid: Optional[int] = None,
         on_progress: Optional[Callable[[int, int], None]] = None,
         check_interrupt: Optional[Callable[[], None]] = None,
+        bypass_limiter: bool = False,
     ) -> dict:
         if not local_path or not os.path.isfile(local_path):
             raise Yun139Error("UPLOAD", f"本地文件不存在: {local_path}")
@@ -1124,6 +1250,7 @@ class DirectTransferEngine:
         name = cloud_name or os.path.basename(local_path)
         norm_dir = _norm_cloud_path(cloud_dir_path or "/")
         cloud_path = f"/{name}" if norm_dir == "/" else f"{norm_dir}/{name}"
+        put_timing: dict = {"start": 0.0, "end": 0.0}
 
         client = self._get_client(account)
         resolver = self.get_resolver(client)
@@ -1186,6 +1313,9 @@ class DirectTransferEngine:
                             "skipped": True,
                             "cloud_path": cloud_path,
                             "name": name,
+                            "put_elapsed": 0.0,
+                            "put_started": 0.0,
+                            "put_finished": 0.0,
                         }
                         if backup_meta and self.on_backup_recovered_done:
                             try:
@@ -1267,6 +1397,8 @@ class DirectTransferEngine:
                         base_done=done_bytes,
                         on_progress=on_progress,
                         check_interrupt=check_interrupt,
+                        bypass_limiter=bypass_limiter,
+                        put_timing=put_timing,
                     )
                     self._check_tid(tid, check_interrupt)
                     client.complete_upload(file_id, upload_id, hashes)
@@ -1331,6 +1463,8 @@ class DirectTransferEngine:
                         base_done=0,
                         on_progress=on_progress,
                         check_interrupt=check_interrupt,
+                        bypass_limiter=bypass_limiter,
+                        put_timing=put_timing,
                     )
                     self._check_tid(tid, check_interrupt)
                     client.complete_upload(file_id, upload_id, hashes)
@@ -1339,6 +1473,13 @@ class DirectTransferEngine:
             if overwrite_mode in ("skip_if_larger", "overwrite") and file_id:
                 self._settle_cloud_name(client, file_id, target_parent_id, name)
 
+            put_started = float(put_timing.get("start") or 0.0)
+            put_finished = float(put_timing.get("end") or 0.0)
+            put_elapsed = (
+                max(0.0, put_finished - put_started)
+                if put_started > 0.0 and put_finished >= put_started
+                else 0.0
+            )
             result = {
                 "file_id": file_id,
                 "size": size,
@@ -1346,6 +1487,9 @@ class DirectTransferEngine:
                 "skipped": False,
                 "cloud_path": cloud_path,
                 "name": name,
+                "put_elapsed": put_elapsed,
+                "put_started": put_started,
+                "put_finished": put_finished,
             }
             if backup_meta and self.on_backup_recovered_done:
                 try:
@@ -1357,7 +1501,7 @@ class DirectTransferEngine:
             if delete_local_on_success:
                 self._safe_remove(local_path)
             resolver.invalidate(parent_id=target_parent_id)
-            self.board.finish(tid, True, note="⚡ 秒传完成" if rapid else "✅ 直传完成")
+            self.board.finish(tid, True, note="秒传完成" if rapid else "直传完成")
             return result
         except TransferPaused:
             # 暂停：严格保留账本与本地暂存缓存
@@ -1365,6 +1509,11 @@ class DirectTransferEngine:
             self.board.set_state(tid, "paused", note="已暂停（已缓存断点）")
             raise
         except TransferCancelled:
+            if scope == "backup":
+                # 监控备份防丢铁律：未确认落云前绝不删除 pending_uploads 本地缓存，且转为暂停保留断点
+                self.journal.flush()
+                self.board.set_state(tid, "paused", note="监控备份缓存受防丢保护，已转为暂停并保留断点")
+                raise TransferPaused("已转为暂停并保留本地缓存")
             self.journal.finish(jkey)
             if delete_local_on_success:
                 self._safe_remove(local_path)
@@ -1418,6 +1567,8 @@ class DirectTransferEngine:
         base_done: int = 0,
         on_progress: Optional[Callable[[int, int], None]] = None,
         check_interrupt: Optional[Callable[[], None]] = None,
+        bypass_limiter: bool = False,
+        put_timing: Optional[dict] = None,
     ):
         url_map = dict(preset_urls)
         for batch_start in range(0, len(part_infos), 100):
@@ -1427,6 +1578,11 @@ class DirectTransferEngine:
                 for u in client.get_upload_urls(file_id, upload_id, missing):
                     url_map[u["partNumber"]] = u
 
+        if put_timing is None:
+            put_timing = {}
+        limiter = None if bypass_limiter else self._rate_limiter
+        if part_infos and not put_timing.get("start"):
+            put_timing["start"] = time.perf_counter()
         completed_so_far = base_done
         for pi in part_infos:
             self._check_tid(tid, check_interrupt)
@@ -1450,8 +1606,14 @@ class DirectTransferEngine:
                 if on_progress:
                     on_progress(cur, total_size)
 
+            def _interrupt_check():
+                self._check_tid(tid, check_interrupt)
+
             try:
-                self._put_part_retry(url, local_path, off, plen, extra_headers, _on_bytes)
+                self._put_part_retry(
+                    url, local_path, off, plen, extra_headers, _on_bytes,
+                    check_interrupt=_interrupt_check, limiter=limiter
+                )
             except (TransferPaused, TransferCancelled):
                 raise
             except Exception as exc:
@@ -1463,10 +1625,15 @@ class DirectTransferEngine:
                 url = entry.get("uploadUrl") if isinstance(entry, dict) else entry
                 extra_headers = entry.get("headers") if isinstance(entry, dict) else None
                 sent_in_part[0] = 0
-                self._put_part_retry(url, local_path, off, plen, extra_headers, _on_bytes)
+                self._put_part_retry(
+                    url, local_path, off, plen, extra_headers, _on_bytes,
+                    check_interrupt=_interrupt_check, limiter=limiter
+                )
 
             completed_so_far = min(total_size, completed_so_far + plen)
             self.journal.mark_part_done(jkey, pnum)
+        if put_timing.get("start"):
+            put_timing["end"] = time.perf_counter()
 
     def _put_part_retry(
         self,
@@ -1477,6 +1644,8 @@ class DirectTransferEngine:
         extra_headers: Optional[dict],
         on_bytes: Optional[Callable[[int], None]],
         attempts: int = 3,
+        check_interrupt: Optional[Callable[[], None]] = None,
+        limiter: Optional[_UploadRateLimiter] = None,
     ):
         last = None
         for k in range(attempts):
@@ -1492,7 +1661,13 @@ class DirectTransferEngine:
                     f.seek(offset)
                     resp = sess.put(
                         url,
-                        data=_FileSlice(f, length, on_bytes),
+                        data=_FileSlice(
+                            f,
+                            length,
+                            on_bytes,
+                            limiter=limiter,
+                            check_interrupt=check_interrupt,
+                        ),
                         timeout=600,
                         headers=headers,
                     )
@@ -1633,7 +1808,7 @@ class DirectTransferEngine:
                         continue
                     os.replace(part_path, final_path)
                     self.dl_journal.finish(dkey)
-                    self.board.finish(tid, True, note="✅ 下载完成")
+                    self.board.finish(tid, True, note="下载完成")
                     return final_path
                 except (TransferPaused, TransferCancelled):
                     raise
@@ -1883,13 +2058,36 @@ class DirectTransferEngine:
             return False
         with self._jobs_lock:
             job = self._paused_jobs.pop(tid, None) or self._failed_jobs.pop(tid, None)
+            self._failed_jobs.pop(tid, None)
+            # 手动恢复必须同步清除自动退避重试队列中的同 tid 旧条目，避免稍后重复入队并发上传
+            self._retry_backup_jobs = [
+                (ts_r, rj) for ts_r, rj in self._retry_backup_jobs if rj.get("tid") != tid
+            ]
         if job is not None:
             self._q.put(job)
         return True
 
-    def cancel_task(self, tid: int) -> bool:
+    def _preserve_backup_task(self, tid: int) -> bool:
+        """监控备份任务防丢保护：取消请求转为暂停，保留 pending_uploads 本地缓存与续传账本。"""
         with self._jobs_lock:
             job = self._paused_jobs.pop(tid, None) or self._failed_jobs.pop(tid, None)
+            self._failed_jobs.pop(tid, None)
+            self._retry_backup_jobs = [
+                (ts_r, rj) for ts_r, rj in self._retry_backup_jobs if rj.get("tid") != tid
+            ]
+            if job is not None:
+                self._paused_jobs[tid] = job
+        ok = self.board.request_pause_preserve(tid)
+        self.log_cb(f"[直传] 监控备份任务 #{tid} 已转为暂停并保留本地缓存（防丢保护，绝不删除未落云缓存）")
+        return ok
+
+    def cancel_task(self, tid: int) -> bool:
+        task_row = self.board.get_task(tid)
+        if task_row and task_row.get("scope") == "backup":
+            return self._preserve_backup_task(tid)
+        with self._jobs_lock:
+            job = self._paused_jobs.pop(tid, None) or self._failed_jobs.pop(tid, None)
+            self._failed_jobs.pop(tid, None)
             kept_retry = []
             for ts_r, rj in self._retry_backup_jobs:
                 if rj.get("tid") == tid:
@@ -1899,7 +2097,6 @@ class DirectTransferEngine:
             self._retry_backup_jobs = kept_retry
             if job and job.get("jkey"):
                 self._active_jkeys.discard(job["jkey"])
-        task_row = self.board.get_task(tid)
         ok = self.board.request_cancel(tid)
         if job:
             if job["kind"] == "upload" and job.get("jkey"):
@@ -1972,11 +2169,31 @@ class DirectTransferEngine:
             self._retry_backup_jobs = keep
         for rj in due:
             tid = rj["tid"]
+            task = self.board.get_task(tid)
+            # 状态守卫：仅失败/暂停任务可自动重试；已恢复排队、进行中或已完成/取消一律跳过
+            if not task or task.get("state") not in ("failed", "paused"):
+                continue
             if self.board.is_cancelled(tid) or self.board.is_paused(tid):
+                continue
+            jkey = rj.get("jkey") or ""
+            if self._is_job_queued_or_running(tid, jkey):
                 continue
             self.board.request_resume(tid)
             self.board.set_state(tid, "queued", note=f"自动退避补传（第 {rj.get('retry_n', 1)} 次）")
             self._q.put(rj)
+
+    def _is_job_queued_or_running(self, tid: int, jkey: str = "") -> bool:
+        if jkey:
+            with self._jobs_lock:
+                if jkey in self._running_jkeys:
+                    return True
+        with self._q.mutex:
+            for item in self._q.queue:
+                if not isinstance(item, dict):
+                    continue
+                if item.get("tid") == tid or (jkey and item.get("jkey") == jkey):
+                    return True
+        return False
 
     def _worker_loop(self, _idx: int):
         while not self._stop:
@@ -1993,14 +2210,21 @@ class DirectTransferEngine:
             tid = job["tid"]
             jkey = job.get("jkey") or ""
             if self.board.is_cancelled(tid):
-                if jkey:
+                if job["kind"] == "upload" and job.get("scope") == "backup":
+                    # 监控备份取消一律转为暂停并保留本地缓存与账本
                     with self._jobs_lock:
-                        self._active_jkeys.discard(jkey)
+                        self._paused_jobs[tid] = job
+                    self.board.request_pause_preserve(tid)
+                else:
+                    if jkey:
+                        with self._jobs_lock:
+                            self._active_jkeys.discard(jkey)
                 self._q.task_done()
                 continue
             if self.board.is_paused(tid):
                 with self._jobs_lock:
                     self._paused_jobs[tid] = job
+                    self._failed_jobs.pop(tid, None)
                 self.board.set_state(tid, "paused", note="已暂停（已缓存断点）")
                 self._q.task_done()
                 continue
@@ -2013,6 +2237,17 @@ class DirectTransferEngine:
                     self.board.set_state(tid, "queued", note=reason or "等待定时上传窗口")
                     self._q.task_done()
                     continue
+            with self._workers_cv:
+                while not self._stop and self._active_jobs >= max(1, self._max_workers):
+                    self._workers_cv.wait(0.2)
+                if self._stop:
+                    self._q.put(job)
+                    self._q.task_done()
+                    continue
+                self._active_jobs += 1
+            if jkey:
+                with self._jobs_lock:
+                    self._running_jkeys.add(jkey)
             try:
                 if job["kind"] == "upload":
                     res = self.upload_file_sync(
@@ -2028,9 +2263,6 @@ class DirectTransferEngine:
                         journal_key=jkey or None,
                         tid=tid,
                     )
-                    if jkey:
-                        with self._jobs_lock:
-                            self._active_jkeys.discard(jkey)
                 elif job["kind"] == "download":
                     self.download_file_sync(
                         file_id=job["file_id"],
@@ -2043,14 +2275,26 @@ class DirectTransferEngine:
                         dl_key=job.get("dl_key"),
                         tid=tid,
                     )
+                with self._jobs_lock:
+                    if jkey:
+                        self._active_jkeys.discard(jkey)
+                    self._failed_jobs.pop(tid, None)
+                    self._paused_jobs.pop(tid, None)
             except TransferPaused:
                 with self._jobs_lock:
                     self._paused_jobs[tid] = job
+                    self._failed_jobs.pop(tid, None)
             except TransferCancelled:
-                if jkey:
-                    with self._jobs_lock:
+                with self._jobs_lock:
+                    self._failed_jobs.pop(tid, None)
+                    if jkey:
                         self._active_jkeys.discard(jkey)
             except Exception as exc:
+                if isinstance(exc, TokenExpiredError) and callable(self.on_cloud_auth_lost):
+                    try:
+                        self.on_cloud_auth_lost(str(exc))
+                    except Exception:
+                        pass
                 if job["kind"] == "upload" and job.get("scope") == "backup" and not self.board.is_cancelled(tid):
                     n = int(job.get("retry_n") or 0) + 1
                     job["retry_n"] = n
@@ -2069,4 +2313,10 @@ class DirectTransferEngine:
                     with self._jobs_lock:
                         self._failed_jobs[tid] = job
             finally:
+                if jkey:
+                    with self._jobs_lock:
+                        self._running_jkeys.discard(jkey)
+                with self._workers_cv:
+                    self._active_jobs = max(0, self._active_jobs - 1)
+                    self._workers_cv.notify_all()
                 self._q.task_done()

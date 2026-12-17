@@ -17,3 +17,6 @@ transfer_stats.json
 direct_upload_journal.json
 *.spec
 !移动爱家监控备份助手.spec
+ZCODE_RULES.md
+TASK_FOR_ZCODE.md
+ZCODE_REPORT.md

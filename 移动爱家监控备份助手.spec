@@ -21,6 +21,7 @@ hiddenimports = [
     "Crypto.Cipher.PKCS1_v1_5",
     "Crypto.PublicKey.RSA",
     "imageio_ffmpeg",
+    "sf_icons",
 ]
 
 a = Analysis(
