@@ -100,6 +100,8 @@ DEFAULT_CONFIG = {
 
 LOG_MAX_BYTES = 5 * 1024 * 1024
 STATE_MAX_DONE = 20000
+STATE_MAX_FAIL = 5000
+LOG_READ_MAX_RECORDS = 50000
 
 CONFIG_RANGES = {
     "retain_days": (1, 30),
@@ -478,6 +480,10 @@ class CameraBackupManager:
         self.auth_lost = False
         self.cloud_auth_lost = False
         self._last_save = 0.0
+        self._last_cloud_verify_ts: float = 0.0
+        self._cloud_verify_interval_sec: int = 1800
+        self._cloud_verify_busy: bool = False
+        self._start_ts: float = time.time()
         self.devices_seen = {"total": 0, "cloud": 0, "ts": 0}
         self._probed_per_bps: dict[str, float] = {}
         self._probed_per_src: dict[str, str] = {}
@@ -644,13 +650,27 @@ class CameraBackupManager:
                 return
             with self.log_lock:
                 recs = []
-                with open(path, "r", encoding="utf-8", errors="ignore") as f:
-                    for line in f:
-                        line = line.strip()
+                # 文件大小安全护栏：正常轮转下当前文件 <=5MB；异常超大时仅读取尾部有界字节，防卡死/OOM
+                try:
+                    fsize = os.path.getsize(path)
+                except OSError:
+                    return
+                max_read = LOG_MAX_BYTES * 2
+                with open(path, "rb") as f:
+                    if fsize > max_read:
+                        try:
+                            f.seek(fsize - max_read)
+                            f.readline()
+                        except OSError:
+                            return
+                    for raw in f:
+                        line = raw.decode("utf-8", "ignore").strip()
                         if not line:
                             continue
                         try:
-                            recs.append(json.loads(line))
+                            obj = json.loads(line)
+                            if isinstance(obj, dict):
+                                recs.append(obj)
                         except Exception:
                             continue
                 changed = False
@@ -768,6 +788,7 @@ class CameraBackupManager:
                 "source": source,
             }
             self.state["fail"].pop(key, None)
+            self._clear_covered_fails_locked(mac)
             self._state_dirty = True
         self._save_state(force=True)
         self._bump_stats("ok", final_size)
@@ -896,6 +917,102 @@ class CameraBackupManager:
                 except Exception:
                     pass
 
+    @staticmethod
+    def _is_covered_by_intervals(start: int, end: int, merged_intervals: list, tol_sec: int = 2) -> bool:
+        """判断 [start, end] 是否被已落云合并区间完整覆盖（短片段按中点判定，容差默认 2 秒）。"""
+        try:
+            s0, e0 = int(start), int(end)
+            tol = max(0, int(tol_sec))
+        except (TypeError, ValueError):
+            return False
+        if e0 <= s0:
+            return False
+        raw = []
+        for iv in merged_intervals or []:
+            try:
+                a, b = int(iv[0]), int(iv[1])
+            except (TypeError, ValueError, IndexError):
+                continue
+            if b > a:
+                raw.append((a, b))
+        if not raw:
+            return False
+        raw.sort()
+        merged = []
+        for a, b in raw:
+            if merged and a <= merged[-1][1] + 2:
+                if b > merged[-1][1]:
+                    merged[-1] = (merged[-1][0], b)
+            else:
+                merged.append((a, b))
+        if (e0 - s0) <= tol * 2:
+            mid = (s0 + e0) // 2
+            return any(a <= mid <= b for a, b in merged)
+        need_a, need_b = s0 + tol, e0 - tol
+        cur = need_a
+        for a, b in merged:
+            if b < cur:
+                continue
+            if a > cur:
+                return False
+            if b >= need_b:
+                return True
+            cur = b
+        return cur >= need_b
+
+    def _done_intervals_by_mac_locked(self, mac: str = "") -> dict:
+        """调用方须持 self.lock；从 state['done'] 构建每个摄像头合并后的已落云区间（相邻间距 <=2s）。"""
+        by_mac: dict[str, list[tuple[int, int]]] = {}
+        for k in list((self.state.get("done") or {}).keys()):
+            parts = str(k).split("|")
+            if len(parts) != 3:
+                continue
+            kmac = parts[0]
+            if mac and kmac != mac:
+                continue
+            try:
+                a, b = int(parts[1]), int(parts[2])
+            except (TypeError, ValueError):
+                continue
+            if b > a:
+                by_mac.setdefault(kmac, []).append((a, b))
+        out = {}
+        for kmac, raw in by_mac.items():
+            raw.sort()
+            merged: list[tuple[int, int]] = []
+            for a, b in raw:
+                if merged and a <= merged[-1][1] + 2:
+                    if b > merged[-1][1]:
+                        merged[-1] = (merged[-1][0], b)
+                else:
+                    merged.append((a, b))
+            out[kmac] = merged
+        return out
+
+    def _clear_covered_fails_locked(self, mac: str = "") -> int:
+        """调用方须持 self.lock；清除已被 state['done'] 完整覆盖的失败条目，返回移除数量。"""
+        done_map = self._done_intervals_by_mac_locked(mac)
+        fail = self.state.get("fail") or {}
+        removed = 0
+        for k in list(fail.keys()):
+            parts = str(k).split("|")
+            if len(parts) != 3:
+                continue
+            kmac = parts[0]
+            if mac and kmac != mac:
+                continue
+            try:
+                a, b = int(parts[1]), int(parts[2])
+            except (TypeError, ValueError):
+                continue
+            intervals = done_map.get(kmac) or []
+            if intervals and self._is_covered_by_intervals(a, b, intervals, tol_sec=2):
+                fail.pop(k, None)
+                removed += 1
+        if removed:
+            self._state_dirty = True
+        return removed
+
     def _save_state(self, force: bool = False):
         with self.lock:
             if not force and not self._state_dirty:
@@ -909,6 +1026,18 @@ class CameraBackupManager:
                     old_keys = sorted(done, key=lambda k: int((done.get(k) or {}).get("end") or 0))
                     for k in old_keys[: len(done) - STATE_MAX_DONE]:
                         done.pop(k, None)
+                fail = self.state.get("fail") or {}
+                if len(fail) > STATE_MAX_FAIL:
+                    old_fails = sorted(
+                        fail,
+                        key=lambda k: (
+                            int((fail.get(k) or {}).get("last") or 0),
+                            int((fail.get(k) or {}).get("ts") or 0),
+                            str(k),
+                        ),
+                    )
+                    for k in old_fails[: len(fail) - STATE_MAX_FAIL]:
+                        fail.pop(k, None)
                 with open(tmp, "w", encoding="utf-8") as f:
                     json.dump(self.state, f, ensure_ascii=False, separators=(",", ":"))
                     f.flush()
@@ -1508,6 +1637,7 @@ class CameraBackupManager:
         keep_d = int(self.cfg.get("cloud_keep_days", 30) or 0)
         n = 0
         with self.lock:
+            n += int(self._clear_covered_fails_locked())
             if keep_d > 0:
                 cutoff = now - keep_d * 86400 - 86400
                 done = self.state.get("done") or {}
@@ -1531,10 +1661,27 @@ class CameraBackupManager:
                 if end < keep_ret:
                     fail.pop(k, None)
                     n += 1
+            if len(fail) > STATE_MAX_FAIL:
+                old_fails = sorted(
+                    fail,
+                    key=lambda k: (
+                        int((fail.get(k) or {}).get("last") or 0),
+                        int((fail.get(k) or {}).get("ts") or 0),
+                        str(k),
+                    ),
+                )
+                for k in old_fails[: len(fail) - STATE_MAX_FAIL]:
+                    fail.pop(k, None)
+                    n += 1
             if n:
                 self._state_dirty = True
         if n:
             self._save_state(force=True)
+        # 同步清理 archive_log.jsonl（及 .1）中超过 retain_days+1 天的过期无本地文件拉流失败
+        try:
+            self._cleanup_archive_log_failures(now - int(self.cfg.get("retain_days", 3) or 3) * 86400 - 86400)
+        except Exception as exc:
+            self.log(f"[backup] prune archive log fail: {type(exc).__name__}")
         return n
 
     # ---------------- 扫描 / 整日冷备份 / 查漏补缺 ----------------
@@ -1608,7 +1755,8 @@ class CameraBackupManager:
                     continue
                 n_cloud += 1
                 try:
-                    chs = self.yk.get_playback_channels(mac, int(ws), int(we)) or []
+                    # 查询右边界直达当前时刻 now，而非安全窗口 we：正在录制的段会真实返回 e0 >= we/now，避免被误判为“已结束”而切出 3 分钟碎片
+                    chs = self.yk.get_playback_channels(mac, int(ws), int(now)) or []
                 except Exception as exc:
                     self.log(f"[backup] {mac[-6:]} 获取回放列表失败: {str(exc)[:100]}")
                     continue
@@ -1628,8 +1776,8 @@ class CameraBackupManager:
                         continue
                     for gap_a, gap_b in self._uncovered_intervals(mac, s0, seg_end, cov_cache, min_gap_sec=2):
                         for a, b in self.split_slice(gap_a, gap_b, slice_sec):
-                            # 正在录制的最后一片不足 slice_sec 时先等它录满再切；已录完的尾片哪怕 2 秒也立刻归档！
-                            if e0 > we and b == seg_end and (b - a) < slice_sec:
+                            # 正在录制/刚停不到60秒的最后一片不足 slice_sec 时先等它录满再切；真正停录超过60秒的尾片哪怕 2 秒也立刻归档！
+                            if (e0 > we or e0 >= int(we) - 60) and b == seg_end and (b - a) < slice_sec:
                                 continue
                             if b - a < 1:
                                 continue
@@ -2213,6 +2361,10 @@ class CameraBackupManager:
         self.devices_seen = {"total": len(devs), "cloud": len(cloud_devs), "ts": time.time()}
         total = len(cloud_devs)
         if total == 0:
+            self._probed_per_bps = {}
+            self._probed_per_src = {}
+            self._probed_avg_bps = 0.0
+            self._probed_bitrate_source = ""
             return {
                 "ok": True,
                 "total_cameras": len(devs),
@@ -2358,6 +2510,13 @@ class CameraBackupManager:
                 }
             )
 
+        valid_probe_macs = {str(x.get("mac") or "") for x in per_camera if x.get("mac")}
+        for stale_mac in list(cache.keys()):
+            if str(stale_mac) not in valid_probe_macs:
+                cache.pop(stale_mac, None)
+        for stale_mac in list((getattr(self, "_probed_per_src", {}) or {}).keys()):
+            if str(stale_mac) not in valid_probe_macs:
+                self._probed_per_src.pop(stale_mac, None)
         probed_count = sum(
             1 for x in per_camera
             if not str(x.get("source") or "").startswith(("回退均值", "默认估算"))
@@ -2516,14 +2675,23 @@ class CameraBackupManager:
         retain_sec = max(1, int(self.cfg.get("retain_days", 3) or 3)) * 86400
         safe_sec = max(120, int(self.cfg.get("safe_minutes", 10) or 10) * 60)
         ws = now - retain_sec + 180
-        we = min(now - safe_sec, ws + max(0.5, float(days or 2.0)) * 86400)
+        slice_sec = max(60, int(self.cfg.get("slice_min", 30)) * 60)
+        safe_right = now - safe_sec
+        we = min(safe_right, ws + max(0.5, float(days or 2.0)) * 86400)
+        if we < safe_right:
+            # 受 days 截断的右边界向下对齐到本地零点起的 slice_sec 整点网格，避免在半小时中间制造残缺尾片
+            try:
+                lt = time.localtime(we)
+                day0_local = int(time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, 0, 0, 0, 0, 0, -1)))
+                we = day0_local + int((int(we) - day0_local) // slice_sec) * slice_sec
+            except (OverflowError, OSError, ValueError):
+                we = int(int(we) // slice_sec * slice_sec)
         if we <= ws:
             return {"ok": True, "queued": 0, "skipped": 0, "msg": "该窗口内没有可抢救片段"}
 
         only = set(macs or self.cfg.get("devices") or [])
         devs = self.yk.get_devices(force=True) or []
         self._refresh_name_disambig(devs)
-        slice_sec = max(60, int(self.cfg.get("slice_min", 30)) * 60)
         pending = []
         skipped = segs = 0
         cov: dict = {}
@@ -2575,6 +2743,17 @@ class CameraBackupManager:
             "window_str": f"{_fmt(ws, '%m-%d %H:%M')} ~ {_fmt(we, '%m-%d %H:%M')}",
         }
 
+    def _is_beyond_retain(self, start_ts: int, margin_sec: int = 180) -> bool:
+        """按云存储保留天数精确到秒判断：超过 retain_days（含边界缓冲秒）的录像绝不拉流。"""
+        ret_sec = int(self.cfg.get("retain_days", 3) or 0) * 86400
+        if ret_sec <= 0 or not start_ts:
+            return False
+        try:
+            a = int(start_ts)
+        except (TypeError, ValueError):
+            return False
+        return (a + ret_sec) <= (time.time() + max(0, int(margin_sec or 0)))
+
     def backup_day(self, date_str: str, macs: Optional[list[str]] = None) -> dict:
         if self.cfg.get("paused"):
             return {"ok": False, "msg": "已暂停备份，请先点击继续"}
@@ -2586,6 +2765,13 @@ class CameraBackupManager:
         if not ok_disk:
             return {"ok": False, "msg": msg_disk}
         day0, day1 = self._day_range(date_str)
+        now = time.time()
+        ret_sec = int(self.cfg.get("retain_days", 3) or 0) * 86400
+        if ret_sec > 0:
+            min_valid = int(now - ret_sec + 180)
+            if day1 <= min_valid:
+                return {"ok": True, "date": date_str, "queued": 0, "skipped": 0, "segments": 0, "msg": "该日期已超过云存保留期，无可拉流录像"}
+            day0 = max(day0, min_valid)
         only = set(macs or self.cfg.get("devices") or [])
         devs = self.yk.get_devices(force=True) or []
         self._refresh_name_disambig(devs)
@@ -2681,6 +2867,8 @@ class CameraBackupManager:
         mac, a, b = parts[0], int(parts[1]), int(parts[2])
         if b <= a:
             return {"ok": False, "msg": "时间段无效"}
+        if self._is_beyond_retain(a, margin_sec=60):
+            return {"ok": False, "msg": "该片段已超过云存保留期，云端录像已过期无法拉流"}
         k = self._key(mac, a, b)
         name = self.device_name(mac)
         with self.lock:
@@ -3973,14 +4161,22 @@ class CameraBackupManager:
     # ---------------- 上传记录与日报中心（日报聚合 / 24h 时间轴 / 重传 / CSV） ----------------
 
     def _read_archive_log_records(self) -> list[dict]:
+        """有界读取 archive_log.jsonl(.1)，每文件最多读尾部 5MB，防止异常大文件卡死内存。"""
         recs = []
         for path in (self.log_file + ".1", self.log_file):
             try:
                 if not os.path.exists(path):
                     continue
-                with open(path, "r", encoding="utf-8", errors="ignore") as f:
-                    for line in f:
-                        line = line.strip()
+                size = os.path.getsize(path)
+                with open(path, "rb") as f:
+                    if size > LOG_MAX_BYTES:
+                        f.seek(size - LOG_MAX_BYTES)
+                        try:
+                            f.readline()
+                        except OSError:
+                            pass
+                    for raw in f:
+                        line = raw.decode("utf-8", "ignore").strip()
                         if not line:
                             continue
                         try:
@@ -3989,9 +4185,144 @@ class CameraBackupManager:
                                 recs.append(obj)
                         except Exception:
                             continue
+                if len(recs) > LOG_READ_MAX_RECORDS:
+                    recs = recs[-LOG_READ_MAX_RECORDS:]
             except OSError:
                 continue
+        if len(recs) > LOG_READ_MAX_RECORDS:
+            recs = recs[-LOG_READ_MAX_RECORDS:]
         return recs
+
+    @staticmethod
+    def _is_expired_archive_fail_record(rec: dict, cutoff: float) -> bool:
+        """仅判定超期且无有效本地文件的拉流失败记录（成功/up_fail/有效期内一律保护）。"""
+        try:
+            status = str((rec or {}).get("status") or "").strip().lower()
+        except Exception:
+            return False
+        if status not in ("fail", "pull_fail"):
+            return False
+        try:
+            lp = str((rec or {}).get("local_path") or "").strip()
+            if lp and os.path.isfile(lp):
+                return False
+        except Exception:
+            pass
+        for key in ("end", "start", "ts"):
+            try:
+                ts = int((rec or {}).get(key) or 0)
+            except (TypeError, ValueError):
+                ts = 0
+            if ts > 0:
+                return float(ts) < float(cutoff)
+        return False
+
+    def _cleanup_archive_log_failures(self, cutoff: float) -> int:
+        """原子重写 archive_log.jsonl(.1)，仅移除超期且无本地文件的失败记录。"""
+        removed = 0
+        try:
+            cutoff = float(cutoff)
+        except (TypeError, ValueError):
+            return 0
+        with self.log_lock:
+            for path in (self.log_file + ".1", self.log_file):
+                if not os.path.exists(path):
+                    continue
+                kept_lines = []
+                changed = False
+                try:
+                    size = os.path.getsize(path)
+                    with open(path, "rb") as f:
+                        if size > LOG_MAX_BYTES * 2:
+                            f.seek(size - LOG_MAX_BYTES * 2)
+                            try:
+                                f.readline()
+                            except OSError:
+                                pass
+                            changed = True
+                        for raw in f:
+                            line = raw.decode("utf-8", "ignore").strip()
+                            if not line:
+                                kept_lines.append(raw)
+                                continue
+                            try:
+                                obj = json.loads(line)
+                            except Exception:
+                                kept_lines.append(raw)
+                                continue
+                            if isinstance(obj, dict) and self._is_expired_archive_fail_record(obj, cutoff):
+                                removed += 1
+                                changed = True
+                                continue
+                            kept_lines.append(raw)
+                except OSError:
+                    continue
+                if not changed:
+                    continue
+                tmp = path + ".tmp"
+                try:
+                    with open(tmp, "wb") as f:
+                        for raw in kept_lines:
+                            if not raw.endswith(b"\n"):
+                                raw = raw + b"\n"
+                            f.write(raw)
+                        f.flush()
+                        try:
+                            os.fsync(f.fileno())
+                        except OSError:
+                            pass
+                    os.replace(tmp, path)
+                except OSError as exc:
+                    try:
+                        if os.path.exists(tmp):
+                            os.remove(tmp)
+                    except OSError:
+                        pass
+                    self.log(f"[backup] 重写归档日志失败: {type(exc).__name__}")
+        return removed
+
+    def clear_expired_fail_records(self) -> dict:
+        """一键清理超过云存保留期且无本地缓存的旧拉流失败（state + archive_log 原子清理）。"""
+        now = time.time()
+        retain_days = max(1, int(self.cfg.get("retain_days", 3) or 3))
+        cutoff = now - retain_days * 86400
+        state_removed = 0
+        with self.lock:
+            fail = self.state.get("fail") or {}
+            for k in list(fail.keys()):
+                parts = str(k).split("|")
+                if len(parts) != 3:
+                    continue
+                try:
+                    a, b = int(parts[1]), int(parts[2])
+                except (TypeError, ValueError):
+                    continue
+                rec = fail.get(k) or {}
+                if not isinstance(rec, dict):
+                    rec = {}
+                lp = str(rec.get("local_path") or rec.get("failed_path") or "").strip()
+                if lp and os.path.isfile(lp):
+                    continue
+                if str(rec.get("status") or "").strip().lower() == "up_fail":
+                    continue
+                if (a > 0 and a < cutoff) or (b > 0 and b < cutoff):
+                    fail.pop(k, None)
+                    state_removed += 1
+            if state_removed:
+                self._state_dirty = True
+        if state_removed:
+            self._save_state(force=True)
+        log_removed = self._cleanup_archive_log_failures(cutoff)
+        total_removed = state_removed + log_removed
+        return {
+            "ok": True,
+            "state_removed": state_removed,
+            "log_removed": log_removed,
+            "archive_removed": log_removed,
+            "removed": total_removed,
+            "cleared": total_removed,
+            "cutoff": int(cutoff),
+        }
 
     @staticmethod
     def _record_day(rec: dict) -> str:
@@ -4196,6 +4527,46 @@ class CameraBackupManager:
                     base["status"] = st
                 final[key] = base
 
+        # 3.5) 基于最终 ok/recovered 记录按摄像头构建合并后的已落云区间（相邻间距 <=2s）
+        done_raw: dict[str, list[tuple[int, int]]] = {}
+        for (kmac, kstart, kend), rec in final.items():
+            st3 = _norm_status(rec.get("status"))
+            if st3 not in ("ok", "recovered"):
+                continue
+            mk = kmac or str(rec.get("mac") or "")
+            try:
+                ks, ke = int(kstart or rec.get("start") or 0), int(kend or rec.get("end") or 0)
+            except (TypeError, ValueError):
+                continue
+            if ke > ks:
+                done_raw.setdefault(mk, []).append((ks, ke))
+        done_intervals: dict[str, list[tuple[int, int]]] = {}
+        for mk, raw in done_raw.items():
+            raw.sort()
+            merged: list[tuple[int, int]] = []
+            for a, b in raw:
+                if merged and a <= merged[-1][1] + 2:
+                    if b > merged[-1][1]:
+                        merged[-1] = (merged[-1][0], b)
+                else:
+                    merged.append((a, b))
+            done_intervals[mk] = merged
+
+        # 区间覆盖自动消错：已被云盘完整覆盖的旧失败（含旧版非整点切片）直接移除
+        for key, rec in list(final.items()):
+            st3 = _norm_status(rec.get("status"))
+            if st3 not in ("pull_fail", "up_fail"):
+                continue
+            kmac, kstart, kend = key
+            mk = kmac or str(rec.get("mac") or "")
+            try:
+                ks = int(kstart or rec.get("start") or 0)
+                ke = int(kend or rec.get("end") or 0)
+            except (TypeError, ValueError):
+                continue
+            if self._is_covered_by_intervals(ks, ke, done_intervals.get(mk, []), tol_sec=2):
+                final.pop(key, None)
+
         # 4) 融合 transfer.board / 当前 queued/active 与 failed_uploads 待传失败任务
         journal_by_key = {}
         try:
@@ -4246,6 +4617,38 @@ class CameraBackupManager:
             new_status = "pending" if st_board in ("queued", "active", "paused") else ("up_fail" if st_board == "failed" else "")
             if not new_status:
                 continue
+            if new_status == "pending":
+                # ① 已被 done 区间完整覆盖的 pending 切片直接跳过，绝不重复计入待传
+                if self._is_covered_by_intervals(start, end, done_intervals.get(mac, []), tol_sec=2):
+                    continue
+                # ② 同摄像头已有重叠度 >=80% 的另一个 pending：保留较新的那条，防止 25+38>48 重复叠加
+                new_ts_cmp = int(row.get("updated") or row.get("created") or time.time())
+                skip_pending = False
+                for ek, er in list(final.items()):
+                    if ek == key:
+                        continue
+                    if _norm_status(er.get("status")) != "pending":
+                        continue
+                    if str(er.get("mac") or ek[0] or "") != mac:
+                        continue
+                    try:
+                        es, ee = int(er.get("start") or ek[1] or 0), int(er.get("end") or ek[2] or 0)
+                    except (TypeError, ValueError):
+                        continue
+                    if ee <= es or end <= start:
+                        continue
+                    overlap = max(0, min(end, ee) - max(start, es))
+                    min_dur = min(end - start, ee - es)
+                    if min_dur <= 0 or (overlap / float(min_dur)) < 0.8:
+                        continue
+                    ets = int(er.get("ts") or 0)
+                    if new_ts_cmp >= ets:
+                        final.pop(ek, None)
+                    else:
+                        skip_pending = True
+                        break
+                if skip_pending:
+                    continue
             # 失败优先于待传；已有失败记录（日志 err 更完整）时保留并补充本地路径
             if existing and _has_issue(existing):
                 if new_status == "pending":
@@ -4333,11 +4736,28 @@ class CameraBackupManager:
                 "dingtalk_notified": False,
             }
 
+        # 4.5) 超 retain_days 且无本地缓存的旧拉流失败归类为 expired（up_fail 本地有 MP4 随时可重传，永不标过期）
+        expire_cutoff = time.time() - max(1, int(self.cfg.get("retain_days", 3) or 3)) * 86400
+        for key, rec in final.items():
+            if _norm_status(rec.get("status")) != "pull_fail":
+                continue
+            lp = str(rec.get("local_path") or "").strip()
+            if lp and os.path.isfile(lp):
+                continue
+            try:
+                st_ts = int(rec.get("start") or key[1] or 0)
+                en_ts = int(rec.get("end") or key[2] or 0)
+            except (TypeError, ValueError):
+                st_ts = en_ts = 0
+            if (st_ts > 0 and st_ts < expire_cutoff) or (en_ts > 0 and en_ts < expire_cutoff):
+                rec["status"] = "expired"
+                rec["retry_hint"] = "已超过爱家云存保留期，云端录像已过期删除"
+
         # 5) 规范化逐条记录
         records = []
         for (mac, start, end), rec in final.items():
             status = _norm_status(rec.get("status"))
-            if status not in ("ok", "recovered", "pending", "pull_fail", "up_fail"):
+            if status not in ("ok", "recovered", "pending", "pull_fail", "up_fail", "expired"):
                 status = "ok"
             bytes_v = int(rec.get("bytes") or 0)
             ts_v = int(rec.get("ts") or end or start or time.time())
@@ -4346,7 +4766,9 @@ class CameraBackupManager:
                 f"{_fmt(start, '%H:%M')} → {_fmt(end, '%H:%M')}" if start else "-"
             )
             retry_hint = ""
-            if status in ("pull_fail", "up_fail"):
+            if status == "expired":
+                retry_hint = "已超过爱家云存保留期，云端录像已过期删除"
+            elif status in ("pull_fail", "up_fail"):
                 retry_hint = "点击「重传」可重新入队拉流/续传"
             elif status == "pending":
                 retry_hint = "等待后台上传或续传"
@@ -4395,6 +4817,7 @@ class CameraBackupManager:
                     "recovered": 0,
                     "pending": 0,
                     "fail": 0,
+                    "expired": 0,
                     "bytes": 0,
                     "timeline_48": ["empty"] * 48,
                 }
@@ -4406,9 +4829,10 @@ class CameraBackupManager:
         kpi = {
             "expected": 0, "ok": 0, "recovered": 0, "pending": 0,
             "pull_fail": 0, "up_fail": 0, "total_fail": 0,
+            "failed": 0, "expired": 0,
             "total_bytes": 0, "cameras_count": 0,
         }
-        rank = {"empty": 0, "ok": 1, "recovered": 2, "pending": 3, "fail": 4}
+        rank = {"empty": 0, "expired": 1, "ok": 2, "recovered": 3, "pending": 4, "fail": 5}
         for r in records:
             c = _cam(str(r.get("mac") or ""), str(r.get("name") or ""))
             st = r["status"]
@@ -4421,6 +4845,9 @@ class CameraBackupManager:
             elif st == "pending":
                 c["pending"] += 1
                 kpi["pending"] += 1
+            elif st == "expired":
+                c["expired"] += 1
+                kpi["expired"] += 1
             else:
                 c["fail"] += 1
                 if st == "pull_fail":
@@ -4454,6 +4881,7 @@ class CameraBackupManager:
         )
         kpi["cameras_count"] = len(per_camera)
         kpi["total_fail"] = kpi["pull_fail"] + kpi["up_fail"]
+        kpi["failed"] = kpi["total_fail"]  # 仅真正可补救的 pull_fail/up_fail，不含 expired
         return {
             "date": date,
             "available_dates": self.list_available_record_dates(),
@@ -4492,6 +4920,8 @@ class CameraBackupManager:
                     continue
                 if target_mac and parts[0] != target_mac:
                     continue
+                if self._is_beyond_retain(a, margin_sec=60):
+                    continue
                 rec = fail.pop(k, None) or {}
                 if isinstance(rec, dict):
                     rec.pop("fail_until", None)
@@ -4529,7 +4959,9 @@ class CameraBackupManager:
                         return True
         except Exception:
             pass
-        # 2) 拉流失败：清冷却并立即 force 入队
+        # 2) 拉流失败：先校验是否已超云存保留期（超期录像云端已删，绝不白拉流）
+        if self._is_beyond_retain(a, margin_sec=60):
+            return False
         with self.lock:
             removed = self.state.get("fail", {}).pop(key, None)
             if removed is not None:
@@ -4575,11 +5007,48 @@ class CameraBackupManager:
 
     # ---------------- 云端直查校验 & 云端过期清理 ----------------
 
-    def verify_cloud(self, force: bool = True) -> dict:
-        """直接调用移动云盘 list_dir 复查云端文件是否真实存在（按目录分组批量查询）。"""
+    @staticmethod
+    def _parse_cloud_mp4_span(date_str: str, filename: str) -> Optional[tuple[int, int]]:
+        """解析云端 MP4 文件名时段：HHMM-HHMM.mp4 或 HHMMSS-HHMMSS.mp4（支持跨午夜 2330-0000）。"""
+        name = os.path.basename(str(filename or "").strip())
+        try:
+            day0, _day1 = CameraBackupManager._day_range(str(date_str or "").strip())
+        except Exception:
+            return None
+        m6 = re.fullmatch(r"(\d{2})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})\.mp4", name, re.I)
+        m4 = None if m6 else re.fullmatch(r"(\d{2})(\d{2})-(\d{2})(\d{2})\.mp4", name, re.I)
+        if not m6 and not m4:
+            return None
+        try:
+            if m6:
+                sh, sm, ss, eh, em, es = (int(x) for x in m6.groups())
+            else:
+                sh, sm, ss, eh, em, es = int(m4.group(1)), int(m4.group(2)), 0, int(m4.group(3)), int(m4.group(4)), 0
+        except (TypeError, ValueError):
+            return None
+        if not (0 <= sh <= 23 and 0 <= sm <= 59 and 0 <= ss <= 59):
+            return None
+        if not (0 <= eh <= 23 and 0 <= em <= 59 and 0 <= es <= 59):
+            return None
+        a_rel = sh * 3600 + sm * 60 + ss
+        b_rel = eh * 3600 + em * 60 + es
+        if b_rel <= a_rel:
+            if b_rel == 0 or (a_rel >= 12 * 3600 and b_rel <= 12 * 3600):
+                b_rel += 86400
+            else:
+                return None
+        if b_rel <= a_rel:
+            return None
+        return day0 + a_rel, day0 + b_rel
+
+    def verify_cloud(self, force: bool = True, reconcile_recent_days: Optional[int] = None) -> dict:
+        """云端双向对账：复查 done 文件真实存在性 + 反向认领云盘完整 MP4 入账并自动消除覆盖失败。"""
         target = self.resolve_target()
         if not target:
-            return {"ok": 0, "missing": 0, "ts": 0, "note": "未登录移动云盘"}
+            return {
+                "ok": 0, "missing": 0, "reconciled": 0, "cleared_fails": 0,
+                "ts": 0, "note": "未登录移动云盘",
+            }
         client = target["client"]
         resolver = self.transfer.get_resolver(client)
         now = int(time.time())
@@ -4587,8 +5056,66 @@ class CameraBackupManager:
 
         with self.lock:
             items = list((self.state.get("done") or {}).items())
+            fail_items = list((self.state.get("fail") or {}).items())
 
-        # 按目录分组：一个日期目录下几十个视频只需 1 次 list_dir
+        # 近期日期集合（含今天及前 N-1 天）：默认 max(retain_days+1, 4) 天
+        if reconcile_recent_days is None:
+            try:
+                recent_n = max(int(self.cfg.get("retain_days", 3) or 3) + 1, 4)
+            except (TypeError, ValueError):
+                recent_n = 4
+        else:
+            try:
+                recent_n = max(1, int(reconcile_recent_days))
+            except (TypeError, ValueError):
+                recent_n = 4
+        recent_n = max(1, min(60, recent_n))
+        recent_dates = [
+            time.strftime("%Y-%m-%d", time.localtime(now - i * 86400))
+            for i in range(recent_n)
+        ]
+        recent_set = set(recent_dates)
+
+        # 安全设备名 -> mac / mac -> 展示名
+        safe_to_mac: dict[str, str] = {}
+        mac_to_name: dict[str, str] = {}
+        try:
+            devs = self.yk.get_devices(force=False) or []
+        except Exception:
+            devs = []
+        try:
+            self._refresh_name_disambig(devs)
+        except Exception:
+            pass
+        for d in devs:
+            if not isinstance(d, dict):
+                continue
+            mac = str(d.get("mac_id") or "").strip()
+            if not mac:
+                continue
+            try:
+                nm = self.device_name(mac, d)
+            except Exception:
+                nm = str(d.get("mac_name") or mac[-8:])
+            if nm:
+                safe_to_mac.setdefault(_safe_name(nm, "device"), mac)
+                mac_to_name.setdefault(mac, nm)
+            raw_nm = str(d.get("mac_name") or "").strip()
+            if raw_nm:
+                safe_to_mac.setdefault(_safe_name(raw_nm, "device"), mac)
+        for k, rec in items + fail_items:
+            parts = str(k).split("|")
+            if len(parts) != 3:
+                continue
+            mac = parts[0]
+            nm = str((rec or {}).get("name") or "").strip() if isinstance(rec, dict) else ""
+            if not mac:
+                continue
+            if nm:
+                safe_to_mac.setdefault(_safe_name(nm, "device"), mac)
+                mac_to_name.setdefault(mac, nm)
+
+        # 原有存在性复查：按目录分组（仅近期/保留期内 done）
         dir_groups: dict[str, list[tuple[str, dict, str]]] = {}
         for k, rec in items:
             if not isinstance(rec, dict):
@@ -4602,19 +5129,67 @@ class CameraBackupManager:
             parent_dir = parent_dir or "/"
             dir_groups.setdefault(parent_dir, []).append((k, rec, fname))
 
-        ok_n = missing_n = 0
-        changed = False
-        for parent_dir, recs in dir_groups.items():
+        # 反向认领目录：done 涉及目录 + 每台已知摄像头 × 近期日期目录
+        root = _norm_cloud_path(target.get("cloud_root") or "")
+        reconcile_meta: dict[str, tuple[str, str]] = {}
+        for k, rec in items:
+            if not isinstance(rec, dict):
+                continue
+            remote = _norm_cloud_path(rec.get("remote") or "")
+            if remote == "/" or "/" not in remote:
+                continue
+            parent_dir, _fname = remote.rsplit("/", 1)
+            parent_dir = parent_dir or "/"
+            date_guess = os.path.basename(parent_dir)
+            if date_guess not in recent_set:
+                continue
+            parts = str(k).split("|")
+            mac = parts[0] if len(parts) == 3 else ""
+            if not mac:
+                continue
+            nm = str(rec.get("name") or "").strip()
+            if nm:
+                mac_to_name.setdefault(mac, nm)
+                safe_to_mac.setdefault(_safe_name(nm, "device"), mac)
+            reconcile_meta[parent_dir] = (mac, date_guess)
+        for safe_dev, mac in safe_to_mac.items():
+            for date_s in recent_dates:
+                pdir = f"{root}/{safe_dev}/{date_s}" if root and root != "/" else f"/{safe_dev}/{date_s}"
+                pdir = _norm_cloud_path(pdir)
+                reconcile_meta.setdefault(pdir, (mac, date_s))
+
+        all_dirs = list(dict.fromkeys(list(dir_groups.keys()) + list(reconcile_meta.keys())))
+        listings: dict[str, list] = {}
+        dir_failed: set[str] = set()
+        folder_exists: dict[str, bool] = {}
+        for parent_dir in all_dirs:
             try:
                 folder_id = resolver.resolve_folder(parent_dir, create=False)
-                cloud_names = set()
-                if folder_id:
-                    for it in resolver.list_dir(folder_id, force=force):
-                        if it.get("type") != "folder":
-                            cloud_names.add(it.get("name") or "")
+                if not folder_id:
+                    listings[parent_dir] = []
+                    folder_exists[parent_dir] = False
+                    continue
+                folder_exists[parent_dir] = True
+                its = resolver.list_dir(folder_id, force=force) or []
+                listings[parent_dir] = [it for it in its if isinstance(it, dict)]
             except Exception as exc:
-                self.log(f"[backup] 云端复查目录失败 {parent_dir}: {exc}")
+                dir_failed.add(parent_dir)
+                self.log(f"[backup] 云端复查目录失败 {parent_dir}: {type(exc).__name__}")
                 continue
+
+        ok_n = missing_n = 0
+        changed = False
+        # 1) 复查 done 存在性
+        for parent_dir, recs in dir_groups.items():
+            if parent_dir in dir_failed:
+                continue
+            cloud_items = listings.get(parent_dir) if parent_dir in listings else None
+            if cloud_items is None:
+                continue
+            cloud_names = set()
+            for it in cloud_items:
+                if it.get("type") != "folder":
+                    cloud_names.add(str(it.get("name") or ""))
             for _k, rec, fname in recs:
                 cur = "ok" if fname in cloud_names else "missing"
                 if cur == "ok":
@@ -4628,12 +5203,256 @@ class CameraBackupManager:
                         self._state_dirty = True
                     changed = True
 
+        # 2) 云盘完整文件反向认领（>=32KB .mp4）
+        reconciled = 0
+        with self.lock:
+            local_intervals = self._done_intervals_by_mac_locked()
+        for parent_dir, (mac, date_s) in reconcile_meta.items():
+            if not mac or parent_dir in dir_failed or not folder_exists.get(parent_dir):
+                continue
+            for it in listings.get(parent_dir) or []:
+                if it.get("type") == "folder" or bool(it.get("isDir")) or bool(it.get("is_dir")):
+                    continue
+                fname = str(it.get("name") or "")
+                if not fname.lower().endswith(".mp4"):
+                    continue
+                try:
+                    fsize = int(it.get("size") or 0)
+                except (TypeError, ValueError):
+                    fsize = 0
+                if fsize < 32 * 1024:
+                    continue
+                span = self._parse_cloud_mp4_span(date_s, fname)
+                if not span:
+                    continue
+                a, b = int(span[0]), int(span[1])
+                if b <= a:
+                    continue
+                if self._is_covered_by_intervals(a, b, local_intervals.get(mac, []), tol_sec=2):
+                    continue
+                dkey = f"{mac}|{a}|{b}"
+                with self.lock:
+                    if dkey in (self.state.get("done") or {}):
+                        continue
+                    if self._is_covered_by_intervals(a, b, local_intervals.get(mac, []), tol_sec=2):
+                        continue
+                    nm = mac_to_name.get(mac) or self.device_name(mac)
+                    remote_path = _norm_cloud_path(parent_dir.rstrip("/") + "/" + fname)
+                    self.state["done"][dkey] = {
+                        "ts": now,
+                        "bytes": fsize,
+                        "remote": remote_path,
+                        "file_id": str(it.get("fileId") or it.get("file_id") or it.get("id") or ""),
+                        "account": target.get("account") or "",
+                        "name": nm,
+                        "dur": int(b - a),
+                        "partial": False,
+                        "cloud": "ok",
+                        "cloud_ts": now,
+                        "day": date_s,
+                        "source": "cloud_sync",
+                    }
+                    self._state_dirty = True
+                local_intervals.setdefault(mac, []).append((a, b))
+                local_intervals[mac].sort()
+                merged_local = []
+                for x, y in local_intervals[mac]:
+                    if merged_local and x <= merged_local[-1][1] + 2:
+                        if y > merged_local[-1][1]:
+                            merged_local[-1] = (merged_local[-1][0], y)
+                    else:
+                        merged_local.append((x, y))
+                local_intervals[mac] = merged_local
+                reconciled += 1
+                changed = True
+
+        # 3) 统一清除被 done 区间覆盖的失败记录
+        with self.lock:
+            cleared_fails = int(self._clear_covered_fails_locked())
+        if cleared_fails:
+            changed = True
+
         if changed:
             self._save_state(force=True)
+        self._last_cloud_verify_ts = time.time()
         with self.lock:
-            self.cloud = {"ok": ok_n, "missing": missing_n, "ts": now}
-        self.log(f"[backup] 云端复查完成: 存在 {ok_n} 片, 缺失 {missing_n} 片")
+            self.cloud = {
+                "ok": ok_n,
+                "missing": missing_n,
+                "reconciled": reconciled,
+                "cleared_fails": cleared_fails,
+                "ts": now,
+            }
+        self.log(
+            f"[backup] 云端复查完成: 存在 {ok_n} 片, 缺失 {missing_n} 片, "
+            f"云盘补录 {reconciled} 片, 自动消除失败 {cleared_fails} 条"
+        )
         return dict(self.cloud)
+
+    def cleanup_short_fragments_and_repull(
+        self, max_minutes: int = 10, dry_run: bool = False, safety_margin_hours: float = 2.0
+    ) -> dict:
+        """安全清理云盘中仍在爱家云存有效期内的短碎片小片（如 <10 分钟的 3 分钟碎片）并按 30 分钟整点重拉。
+
+        安全底线：
+        - 仅处理距离云存过期仍剩 >= safety_margin_hours（默认 2 小时）的碎片，临期/已过期碎片绝不动；
+        - 云端文件只移入移动云盘回收站（client.trash），绝不永久删除；
+        - 从本地 done 账本移除后自动触发 scan_once(force=True) 重新拉取完整 30 分钟切片。
+        """
+        max_sec = max(60, int(max_minutes or 10) * 60)
+        ret_sec = max(1, int(self.cfg.get("retain_days", 3) or 3)) * 86400
+        now = time.time()
+        safe_cutoff = now - ret_sec + max(1800, int(float(safety_margin_hours or 2.0) * 3600))
+
+        cands: list[tuple[str, str, int, int, dict]] = []
+        with self.lock:
+            done_items = list((self.state.get("done") or {}).items())
+        for k, rec in done_items:
+            if not isinstance(rec, dict):
+                continue
+            parts = str(k).split("|")
+            if len(parts) != 3:
+                continue
+            try:
+                mac, a, b = parts[0], int(parts[1]), int(parts[2])
+            except (TypeError, ValueError):
+                continue
+            dur = b - a
+            if dur <= 0 or dur >= max_sec:
+                continue
+            if a < safe_cutoff:
+                continue
+            cands.append((k, mac, a, b, dict(rec)))
+
+        total_bytes = sum(int(r.get("bytes") or 0) for _, _, _, _, r in cands)
+        days = sorted({_fmt(a, "%Y-%m-%d") for _, _, a, _, _ in cands})
+        if dry_run:
+            return {
+                "ok": True,
+                "count": len(cands),
+                "bytes": total_bytes,
+                "days": days,
+                "max_minutes": max_minutes,
+            }
+        if not cands:
+            return {"ok": True, "count": 0, "trashed": 0, "removed": 0, "requeued": 0, "days": []}
+
+        target = self.resolve_target()
+        if not target:
+            return {"ok": False, "msg": "尚未登录中国移动云盘账号"}
+        client = target["client"]
+        resolver = self.transfer.get_resolver(client)
+
+        file_ids: list[str] = []
+        need_lookup: dict[str, list[tuple[str, str]]] = {}
+        for k, _mac, _a, _b, rec in cands:
+            fid = str(rec.get("file_id") or "").strip()
+            if fid:
+                file_ids.append(fid)
+            else:
+                remote = _norm_cloud_path(rec.get("remote") or "")
+                if remote != "/" and "/" in remote:
+                    pdir, fname = remote.rsplit("/", 1)
+                    need_lookup.setdefault(pdir or "/", []).append((k, fname))
+
+        for pdir, pairs in need_lookup.items():
+            try:
+                folder_id = resolver.resolve_folder(pdir, create=False)
+                if not folder_id:
+                    continue
+                by_name = {
+                    str(it.get("name") or ""): str(it.get("fileId") or "")
+                    for it in resolver.list_dir(folder_id, force=True)
+                    if it.get("type") != "folder"
+                }
+                for _k, fname in pairs:
+                    fid = by_name.get(fname)
+                    if fid:
+                        file_ids.append(fid)
+            except Exception:
+                continue
+
+        uniq_ids = list(dict.fromkeys([fid for fid in file_ids if fid]))
+        trashed = 0
+        for i in range(0, len(uniq_ids), 50):
+            batch = uniq_ids[i:i + 50]
+            try:
+                client.trash(batch)
+                trashed += len(batch)
+            except Exception as exc:
+                self.log(f"[backup] 移入云盘回收站失败（已跳过继续）: {sanitize_log_text(str(exc))[:120]}")
+
+        removed = 0
+        with self.lock:
+            done = self.state.get("done") or {}
+            for k, _mac, _a, _b, _rec in cands:
+                if done.pop(k, None) is not None:
+                    removed += 1
+            if removed:
+                self._state_dirty = True
+        if removed:
+            self._save_state(force=True)
+
+        requeued = 0
+        try:
+            if not self.cfg.get("paused") and self.yk.logged_in():
+                sres = self.scan_once(force=True)
+                if isinstance(sres, dict) and sres.get("ok"):
+                    requeued = int(sres.get("queued") or 0)
+        except Exception:
+            pass
+
+        self.log(
+            f"[backup] 碎片小片(<{max_minutes}分钟)清理完成: 移除账本 {removed} 片, "
+            f"移入云盘回收站 {trashed} 个文件, 已重新入队 {requeued} 片完整切片"
+        )
+        return {
+            "ok": True,
+            "count": len(cands),
+            "removed": removed,
+            "trashed": trashed,
+            "requeued": requeued,
+            "days": days,
+        }
+
+    def _maybe_cloud_verify(self, now: Optional[float] = None) -> bool:
+        """后台守护轮询：启动满 120 秒、已登录云盘、未暂停、距上次复查满 1800 秒时静默执行；防重入。"""
+        try:
+            now_f = float(now if now is not None else time.time())
+            if self._stop:
+                return False
+            if self.cfg.get("paused"):
+                return False
+            if now_f - float(self._start_ts or 0.0) < 120.0:
+                return False
+            if now_f - float(self._last_cloud_verify_ts or 0.0) < float(self._cloud_verify_interval_sec or 1800):
+                return False
+            if self.resolve_target() is None:
+                return False
+            with self.lock:
+                if self._cloud_verify_busy:
+                    return False
+                self._cloud_verify_busy = True
+            try:
+                self.verify_cloud(force=True)
+            finally:
+                self._last_cloud_verify_ts = time.time()
+                with self.lock:
+                    self._cloud_verify_busy = False
+            return True
+        except Exception:
+            return False
+
+    def _cloud_verify_loop(self):
+        while not self._stop:
+            for _ in range(30):
+                if self._stop:
+                    return
+                time.sleep(1)
+            try:
+                self._maybe_cloud_verify()
+            except Exception:
+                pass
 
     def cleanup_cloud(self, force: bool = False) -> dict:
         """直接调用移动云盘 API 将超过 cloud_keep_days 天的日期目录移入回收站。"""
@@ -4880,7 +5699,13 @@ class CameraBackupManager:
                 f"{_safe_name(v.get('mac', ''), 'dev')}_{v.get('start')}_{v.get('end')}"
                 for v in self.active.values()
             }
-            active_dirs = {os.path.abspath(x) for x in getattr(self, "_active_hls_dirs", set())}
+            # 清理已不存在目录的陈旧登记，避免 _active_hls_dirs 长期累积
+            alive_dirs = {
+                os.path.abspath(x) for x in getattr(self, "_active_hls_dirs", set())
+                if os.path.isdir(str(x))
+            }
+            self._active_hls_dirs = set(alive_dirs)
+            active_dirs = set(alive_dirs)
         try:
             names = os.listdir(self.tmp_dir)
         except OSError:
@@ -5219,9 +6044,11 @@ class CameraBackupManager:
         self.cleanup_tmp()
         t1 = threading.Thread(target=self._scan_loop, daemon=True, name="backup-scan")
         t2 = threading.Thread(target=self._day_loop, daemon=True, name="backup-day")
+        t3 = threading.Thread(target=self._cloud_verify_loop, daemon=True, name="backup-cloud-verify")
         t1.start()
         t2.start()
-        self._threads = [t1, t2]
+        t3.start()
+        self._threads = [t1, t2, t3]
         self._ensure_workers()
         try:
             self.notifier.start()
@@ -5254,6 +6081,11 @@ class CameraBackupManager:
                 pass
         with self._procs_lock:
             self._active_procs.clear()
+        with self.lock:
+            self._inflight_reserve.clear()
+            self._active_hls_dirs = {
+                x for x in getattr(self, "_active_hls_dirs", set()) if os.path.isdir(str(x))
+            }
         for t in list(self._threads):
             try:
                 t.join(timeout=3.0)

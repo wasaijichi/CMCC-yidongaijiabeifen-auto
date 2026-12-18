@@ -1,10 +1,24 @@
-# 移动爱家监控备份助手 v1.0.6
+# 移动爱家监控备份助手 v1.0.7
 
-> 开源项目主页：[https://github.com/wasaijichi/CMCC-yidongaijiabeifen-auto](https://github.com/wasaijichi/CMCC-yidongaijiabeifen-auto) · 作者：**Wasaijichi** · [下载最新 v1.0.6 绿色单文件版](https://github.com/wasaijichi/CMCC-yidongaijiabeifen-auto/releases/tag/v1.0.6)
+> 开源项目主页：[https://github.com/wasaijichi/CMCC-yidongaijiabeifen-auto](https://github.com/wasaijichi/CMCC-yidongaijiabeifen-auto) · 作者：**Wasaijichi** · [下载最新 v1.0.7 绿色单文件版](https://github.com/wasaijichi/CMCC-yidongaijiabeifen-auto/releases/tag/v1.0.7)
 
 基于 **PySide6 (Qt 6) Apple macOS Sequoia 极简美学与 2× HiDPI SF Symbols 矢量图标** 打造的全新一体化 Windows 桌面软件：将 **中国移动云盘直传上传/下载** 与 **移动爱家摄像头云回放自动备份** 深度融合，全程走移动云盘个人直传通道（**无需挂载本地磁盘、无需 WinFsp**），针对 **移动云电脑（8H16G / 100Mbps 对等宽带）7×24 小时无人值守挂机** 专项优化，全部默认缓存与配置严格保存在 **软件当前目录 `data\`** 下，开箱即用。
 
 ---
+
+## v1.0.7 全面稳态升级（根治 3 分钟碎片 + 云盘双向对账消错 + 7×24 防爆巡检 + 清空队列与碎片重拉）
+
+- **彻底根治「3 分钟碎片小片」**：`ydkj_core.get_playback_channels()` 超过 24 小时自动分段查询并无缝合并连续录像段，彻底消除服务端 24h 截断断崖；`scan_once()` 右边界查至 `now` 并强化实时录制尾片守卫（未满 30 分钟整点网格等待录满，真停录短尾仍一秒不漏立刻补齐）；`rescue_earliest_days()` 截断右边界向下对齐整点网格。
+- **云盘双向对账自动消错 + 后台 30 分钟静默轮询**：升级 `verify_cloud()`，扫云盘 `/摄像头回放/<设备>/<近4天>/` 发现真实存在且完整的 `.mp4`（≥32 KB）即自动反向补录进 `done` 账本并按**区间覆盖**自动消除旧版不同切片边界留下的失败记录；独立守护线程每 30 分钟静默对账。
+- **按云存设置精确到秒全入口防拉流 + 已过期自动归类与一键清理**：统一 `_is_beyond_retain()` 覆盖 `scan_once` / `backup_day` / `redownload` / `retry_failed_for_day` / `retry_single_slice` / `_run_job`，超过 `retain_days` 精确到秒绝不拉流；超期无本地缓存的旧拉流失败自动归灰为 `已过期`（不混入红色待补，本地 `failed_uploads\` 上传失败永不标过期），支持后台自动清理及失败中心 **「清理已过期记录」** 一键清理。
+- **新增「清空待传队列」与「清理并重拉云盘碎片小片 (<10分钟)」工具**：
+  - 传输队列新增二次确认 **「清空待传队列」** 按钮（监控队列安全清空任务、账本与本地未传缓存，手动队列绝不删原文件），且优化 `TransferBoard.snapshot()` 让 **「直传中」绝对置顶**、单页扩至展示前 300 条并如实提示总条数；
+  - 监控备份「维护」菜单新增 **「清理并重拉云盘碎片小片 (<10分钟)」**：先预览数量，确认后仅对距过期仍剩 ≥2 小时安全余量的小片移入移动云盘回收站（可还原）并自动按 30 分钟整片重拉。
+- **全软件表格表头对齐 + 待传计数去重 + 7×24 防日志/账本/内存溢出全面加固**：
+  - `_style_table()` 统一默认表头左对齐、居中列同步居中；修复「上传记录」中 `pending` 重复叠加计数；
+  - 全面封顶 18 处持久化/内存结构：`app.log`（5MB×3）、`archive_log.jsonl`（5MB+`.1` + 有界读取 + 原子写）、`state["done"]`（20000）/`state["fail"]`（5000）、`transfer_stats.json`（180 天）、`ydkj_login_fields.json`（50 条原子写）、`direct_upload_journal.json`（2000 上限且严保本地有效断点）、`TransferBoard`（500 终态即时裁剪）、UI 日志队列（1000 非阻塞）与文本框（1500 行）。
+- **重写全局上传限速器为精准连续令牌桶**：彻底修复 Windows 15.6ms 定时器粒度在 8KB 小块读取下导致限速严重偏慢（最高偏差 -85%）或突发冲峰的问题，实测 1/2 路并发、8KB/64KB 分块在 0.5–10 MB/s 全区间精准贴合设定值（误差 ±2%）。
+- **自动化回归测试扩充至 68 项（68 / 68 全绿）**。
 
 ## v1.0.6 关键修复（Python 直连 HLS 引擎根治云电脑 8 路拉流/测码率失败）
 

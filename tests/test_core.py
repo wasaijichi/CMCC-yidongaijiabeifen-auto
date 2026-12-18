@@ -1252,6 +1252,42 @@ class CoreUnitTests(unittest.TestCase):
         # 取消限速后立即可用
         self.assertAlmostEqual(self.engine.upload_limit_mbs, 0.0, places=3)
 
+        # v1.0.7 回归：Windows 15.6ms 定时器粒度下，8KB/16KB 小块单线程与多线程并发令牌桶均不塌陷（误差 ±15% 内）
+        lim_single = direct_transfer._UploadRateLimiter(2.8)
+        target_bytes = int(2.8 * 1024 * 1024 * 0.6)
+        t0 = time.monotonic()
+        sent = 0
+        while sent < target_bytes:
+            c = min(8192, target_bytes - sent)
+            lim_single.acquire(c)
+            sent += c
+        dt_single = time.monotonic() - t0
+        actual_single = (sent / (1024 * 1024)) / dt_single
+        self.assertGreaterEqual(actual_single, 2.45, f"8KB 小块单线程限速严重偏低: {actual_single:.2f} MB/s")
+        self.assertLessEqual(actual_single, 3.15, f"8KB 小块单线程限速偏高: {actual_single:.2f} MB/s")
+
+        # 3 线程共享 6.0 MB/s 配额（16KB urllib3 分块）：聚合速率贴合 6.0 MB/s（不会塌陷到 3.0 MB/s）
+        lim_multi = direct_transfer._UploadRateLimiter(6.0)
+        per_thread = int(6.0 * 1024 * 1024 * 0.5 / 3)
+        t0 = time.monotonic()
+
+        def _worker():
+            rem = per_thread
+            while rem > 0:
+                c = min(16384, rem)
+                lim_multi.acquire(c)
+                rem -= c
+
+        threads = [threading.Thread(target=_worker) for _ in range(3)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join(timeout=10)
+        dt_multi = time.monotonic() - t0
+        actual_multi = ((per_thread * 3) / (1024 * 1024)) / dt_multi
+        self.assertGreaterEqual(actual_multi, 5.2, f"3 线程 16KB 并发限速偏低: {actual_multi:.2f} MB/s")
+        self.assertLessEqual(actual_multi, 6.8, f"3 线程 16KB 并发限速偏高: {actual_multi:.2f} MB/s")
+
     def test_mac_containing_401_does_not_false_trigger_cloud_auth_lost(self):
         """回归验证：摄像头 MAC/URL 含 '401'（如 1008200129111120440195619）拉流失败绝不可误报移动云盘登录过期；真 TokenExpiredError 才置位，续传成功后自动清除。"""
         from yun139_client import TokenExpiredError
@@ -1514,7 +1550,8 @@ class CoreUnitTests(unittest.TestCase):
         we = int(now - 300)
         yk = _FakeYdkjClient()
         yk.get_devices = lambda force=True: [{"mac_id": mac, "mac_name": "客厅", "cloud_status": 1}]
-        yk.get_playback_channels = lambda m, start, end: [{"start_time": ws1, "end_time": we}]
+        seg_stop = we - 120  # 真正停录 >60s 的尾片应立刻补齐（TASK-011：实时录制中尾片等待整片）
+        yk.get_playback_channels = lambda m, start, end: [{"start_time": ws1, "end_time": seg_stop}]
         mgr = camera_backup.CameraBackupManager(
             data_dir=str(self.base / "bk_scan"),
             yk=yk,
@@ -1535,7 +1572,7 @@ class CoreUnitTests(unittest.TestCase):
                     slices.append((int(p[1]), int(p[2])))
             slices.sort()
             self.assertEqual(slices[0][0], ws1)
-            self.assertEqual(slices[-1][1], we)
+            self.assertEqual(slices[-1][1], seg_stop)
             for i, (a, b) in enumerate(slices):
                 self.assertLess(a, b)
                 if i:
@@ -2913,7 +2950,7 @@ class CoreUnitTests(unittest.TestCase):
             names_getter=lambda: dict(names),
             log_cb=lambda _m: None,
         )
-        date = "2026-12-15"
+        date = time.strftime("%Y-%m-%d", time.localtime(time.time() - 86400))
         day0, _day1 = mgr._day_range(date)
         # 客厅：ok + recovered + 先失败后成功（最终 recovered）
         mgr._append_log({"ts": day0 + 10, "mac": "M_OK", "name": "客厅", "start": day0, "end": day0 + 1800,
@@ -4323,6 +4360,837 @@ class CoreUnitTests(unittest.TestCase):
                     except Exception:
                         pass
                     logging.getLogger().removeHandler(h)
+
+
+    def test_task011_interval_coverage_auto_clears_offset_fails(self):
+        """TASK-011 A/C：旧版非整点失败被整点 done 合并区间覆盖后，落云即消错且日报 failed==0。"""
+        yk = _FakeYdkjClient()
+        logs = []
+        mgr = camera_backup.CameraBackupManager(
+            data_dir=str(self.base / "bk_t11_cover"),
+            yk=yk,
+            transfer_engine=self.engine,
+            ffmpeg_getter=lambda: "fake_ffmpeg",
+            log_cb=logs.append,
+        )
+        date = time.strftime("%Y-%m-%d", time.localtime(time.time() - 86400))
+        day0, _day1 = mgr._day_range(date)
+        old_a = day0 + 3 * 3600 + 14 * 60
+        old_b = day0 + 3 * 3600 + 44 * 60
+        old_key = f"M1|{old_a}|{old_b}"
+        with mgr.lock:
+            mgr.state["fail"][old_key] = {
+                "count": 2, "last": int(time.time()), "err": "旧版非整点失败", "name": "客厅",
+            }
+            mgr._state_dirty = True
+        mgr._save_state(force=True)
+
+        # 第一片 03:00→03:30：尚未完全覆盖 03:14→03:44，失败仍保留
+        mgr.mark_recovered_upload_done(
+            {"job_key": f"M1|{day0 + 3 * 3600}|{day0 + 3 * 3600 + 1800}", "mac": "M1",
+             "start": day0 + 3 * 3600, "end": day0 + 3 * 3600 + 1800,
+             "name": "客厅", "day": date, "recovered": False},
+            {"size": 40000, "cloud_path": f"/摄像头回放/客厅/{date}/0300-0330.mp4", "file_id": "F11A"},
+        )
+        self.assertIn(old_key, mgr.state["fail"])
+
+        # 第二片 03:30→04:00：两片合并区间完整覆盖旧失败 -> 自动清除
+        mgr.mark_recovered_upload_done(
+            {"job_key": f"M1|{day0 + 3 * 3600 + 1800}|{day0 + 4 * 3600}", "mac": "M1",
+             "start": day0 + 3 * 3600 + 1800, "end": day0 + 4 * 3600,
+             "name": "客厅", "day": date, "recovered": False},
+            {"size": 40000, "cloud_path": f"/摄像头回放/客厅/{date}/0330-0400.mp4", "file_id": "F11B"},
+        )
+        self.assertNotIn(old_key, mgr.state["fail"], "落云即消：覆盖旧失败必须清除")
+
+        # 直接验证区间覆盖辅助（短片段按中点、相邻 2 秒合并、容差 2 秒）
+        merged = [(day0 + 3 * 3600, day0 + 3 * 3600 + 1800),
+                  (day0 + 3 * 3600 + 1800, day0 + 4 * 3600)]
+        self.assertTrue(mgr._is_covered_by_intervals(old_a, old_b, merged, tol_sec=2))
+        self.assertFalse(mgr._is_covered_by_intervals(old_a, old_b, merged[:1], tol_sec=2))
+        self.assertTrue(mgr._is_covered_by_intervals(old_a, old_a + 4, merged, tol_sec=2))
+        self.assertFalse(mgr._is_covered_by_intervals(old_a, day0 + 4 * 3600 + 600, merged, tol_sec=2))
+
+        # 日报同样自动消错：即使归档日志仍残留旧失败，也绝不计入失败
+        mgr._append_log({
+            "ts": int(time.time()), "day": date, "mac": "M1", "name": "客厅",
+            "start": old_a, "end": old_b, "slice": "03:14 → 03:44", "bytes": 0,
+            "status": "pull_fail", "err": "旧版非整点失败", "local_path": "",
+        })
+        report = mgr.get_daily_upload_report(date)
+        self.assertEqual(report["kpi"]["failed"], 0)
+        self.assertEqual(report["kpi"]["pull_fail"], 0)
+        self.assertFalse(any(r["status"] in ("pull_fail", "up_fail", "expired") for r in report["records"]))
+        self.assertEqual(report["kpi"]["ok"], 2)
+        mgr.stop()
+
+    def test_task011_verify_cloud_bidirectional_reconcile_and_clear_fails(self):
+        """TASK-011 B：verify_cloud 反向认领 >=32KB 完整 mp4、解析 HHMM/HHMMSS/跨午夜、并自动消除失败。"""
+        logs = []
+        yk = _FakeYdkjClient()
+        yk.get_devices = lambda force=False: [{"mac_id": "M1", "mac_name": "客厅", "cloud_status": 1}]
+        mgr = camera_backup.CameraBackupManager(
+            data_dir=str(self.base / "bk_t11_verify"),
+            yk=yk,
+            transfer_engine=self.engine,
+            ffmpeg_getter=lambda: "fake_ffmpeg",
+            names_getter=lambda: {"M1": "客厅"},
+            log_cb=logs.append,
+        )
+        date = time.strftime("%Y-%m-%d")
+        day0, _day1 = mgr._day_range(date)
+        root_id = self.client.create_folder("/", "摄像头回放")
+        dev_id = self.client.create_folder(root_id, "客厅")
+        day_id = self.client.create_folder(dev_id, date)
+
+        def _add_cloud_file(name, size, fid):
+            item = {"fileId": fid, "name": name, "type": "file", "size": size, "parentFileId": day_id}
+            self.client.folders.setdefault(day_id, []).append(item)
+            self.client.files_by_id[fid] = item
+
+        _add_cloud_file("0300-0330.mp4", 40 * 1024, "CF1")
+        _add_cloud_file("050542-050618.mp4", 50 * 1024, "CF2")
+        _add_cloud_file("2330-0000.mp4", 60 * 1024, "CF3")
+        _add_cloud_file("0400-0430.mp4", 31 * 1024, "CF_SMALL")
+
+        fail_specs = [
+            (day0 + 3 * 3600, day0 + 3 * 3600 + 1800),
+            (day0 + 5 * 3600 + 5 * 60 + 42, day0 + 5 * 3600 + 6 * 60 + 18),
+            (day0 + 23 * 3600 + 30 * 60, day0 + 24 * 3600),
+            (day0 + 4 * 3600, day0 + 4 * 3600 + 1800),  # 对应 <32KB 损坏文件，不得被认领
+        ]
+        with mgr.lock:
+            for i, (fa, fb) in enumerate(fail_specs):
+                mgr.state["fail"][f"M1|{fa}|{fb}"] = {"count": 1, "last": int(time.time()), "name": "客厅", "err": f"fail{i}"}
+            mgr._state_dirty = True
+        mgr._save_state(force=True)
+
+        # 解析器单独校验
+        self.assertEqual(
+            mgr._parse_cloud_mp4_span(date, "2330-0000.mp4"),
+            (day0 + 23 * 3600 + 30 * 60, day0 + 86400),
+        )
+        self.assertIsNone(mgr._parse_cloud_mp4_span(date, "bad-name.mp4"))
+
+        res = mgr.verify_cloud(force=True, reconcile_recent_days=4)
+        self.assertEqual(res["reconciled"], 3)
+        self.assertEqual(res["cleared_fails"], 3)
+        self.assertEqual(res["ok"], 0)
+        self.assertEqual(res["missing"], 0)
+        k1 = f"M1|{day0 + 3 * 3600}|{day0 + 3 * 3600 + 1800}"
+        k2 = f"M1|{day0 + 5 * 3600 + 5 * 60 + 42}|{day0 + 5 * 3600 + 6 * 60 + 18}"
+        k3 = f"M1|{day0 + 23 * 3600 + 30 * 60}|{day0 + 24 * 3600}"
+        k4 = f"M1|{day0 + 4 * 3600}|{day0 + 4 * 3600 + 1800}"
+        for key, fid, size in ((k1, "CF1", 40 * 1024), (k2, "CF2", 50 * 1024), (k3, "CF3", 60 * 1024)):
+            rec = mgr.state["done"][key]
+            self.assertEqual(rec["source"], "cloud_sync")
+            self.assertEqual(rec["bytes"], size)
+            self.assertEqual(rec["file_id"], fid)
+            self.assertEqual(rec["cloud"], "ok")
+            self.assertIn(date, rec["remote"])
+            self.assertNotIn(key, mgr.state["fail"])
+        self.assertNotIn(k4, mgr.state["done"], "<32KB 损坏文件绝不误认领")
+        self.assertIn(k4, mgr.state["fail"])
+        self.assertTrue(any("云盘补录 3 片, 自动消除失败 3 条" in m for m in logs))
+
+        # 再次对账：已被 done 覆盖的不重复补录、不重复消错
+        res2 = mgr.verify_cloud(force=True, reconcile_recent_days=4)
+        self.assertEqual(res2["reconciled"], 0)
+        self.assertEqual(res2["cleared_fails"], 0)
+        self.assertEqual(len(mgr.state["done"]), 3)
+        self.assertIn(k4, mgr.state["fail"])
+        # 云盘文件存在性复查：3 条 cloud_sync done 应被核实为 ok
+        self.assertEqual(res2["ok"], 3)
+        mgr.stop()
+
+    def test_task011_expired_pull_fail_and_pending_dedup(self):
+        """TASK-011 C：超期无本地 pull_fail 归 expired、up_fail 永不过期、clear API 精确清理、pending 去重。"""
+        yk = _FakeYdkjClient()
+        mgr = camera_backup.CameraBackupManager(
+            data_dir=str(self.base / "bk_t11_exp"),
+            yk=yk,
+            transfer_engine=self.engine,
+            ffmpeg_getter=lambda: "fake_ffmpeg",
+            names_getter=lambda: {"M1": "正大门"},
+            log_cb=lambda _m: None,
+        )
+        mgr.set_config({"retain_days": 3})
+        old_date = time.strftime("%Y-%m-%d", time.localtime(time.time() - 5 * 86400))
+        old0, _old1 = mgr._day_range(old_date)
+        local_ok = self.base / "cached_old.mp4"
+        local_ok.write_bytes(b"C" * 1024)
+
+        # 旧日期日志：1) 无本地 pull_fail -> expired；2) up_fail 永不 expired；3) 有本地旧 pull_fail 保持可重传；4) ok/recovered 保留
+        mgr._append_log({
+            "ts": old0 + 100, "day": old_date, "mac": "M1", "name": "正大门",
+            "start": old0 + 600, "end": old0 + 2400, "slice": "00:10 → 00:40",
+            "bytes": 0, "status": "pull_fail", "err": "超期拉流失败", "local_path": "",
+        })
+        mgr._append_log({
+            "ts": old0 + 200, "day": old_date, "mac": "M1", "name": "正大门",
+            "start": old0 + 3600, "end": old0 + 5400, "slice": "01:00 → 01:30",
+            "bytes": 0, "status": "up_fail", "err": "上传失败待补", "local_path": str(local_ok),
+        })
+        mgr._append_log({
+            "ts": old0 + 300, "day": old_date, "mac": "M1", "name": "正大门",
+            "start": old0 + 7200, "end": old0 + 9000, "slice": "02:00 → 02:30",
+            "bytes": 0, "status": "pull_fail", "err": "有本地缓存", "local_path": str(local_ok),
+        })
+        mgr._append_log({
+            "ts": old0 + 400, "day": old_date, "mac": "M1", "name": "正大门",
+            "start": old0 + 10800, "end": old0 + 12600, "slice": "03:00 → 03:30",
+            "bytes": 1000, "status": "ok", "remote": f"/摄像头回放/正大门/{old_date}/0300-0330.mp4",
+        })
+        mgr._append_log({
+            "ts": old0 + 500, "day": old_date, "mac": "M1", "name": "正大门",
+            "start": old0 + 14400, "end": old0 + 16200, "slice": "04:00 → 04:30",
+            "bytes": 1200, "status": "recovered", "remote": f"/摄像头回放/正大门/{old_date}/0400-0430.mp4",
+        })
+        report_old = mgr.get_daily_upload_report(old_date)
+        rec_by_start = {int(r["start"]): r for r in report_old["records"]}
+        self.assertEqual(rec_by_start[old0 + 600]["status"], "expired")
+        self.assertEqual(rec_by_start[old0 + 600]["retry_hint"], "已超过爱家云存保留期，云端录像已过期删除")
+        self.assertEqual(rec_by_start[old0 + 3600]["status"], "up_fail", "up_fail 本地有 MP4，永不过期")
+        self.assertEqual(rec_by_start[old0 + 7200]["status"], "pull_fail", "有有效本地文件不标过期")
+        self.assertEqual(report_old["kpi"]["expired"], 1)
+        self.assertEqual(report_old["kpi"]["failed"], 2)
+        self.assertEqual(report_old["kpi"]["pull_fail"], 1)
+        self.assertEqual(report_old["kpi"]["up_fail"], 1)
+        cam_old = report_old["per_camera"][0]
+        self.assertEqual(cam_old["expired"], 1)
+        self.assertEqual(cam_old["fail"], 2)
+        self.assertEqual(cam_old["timeline_48"][0], "expired")
+
+        # state["fail"] 同时放置超期无本地 / 超期有本地 / 超期 up_fail / 有效期内失败
+        recent_a = int(time.time()) - 3600
+        recent_b = recent_a + 1800
+        old_a, old_b = old0 + 20000, old0 + 21800
+        old_c, old_d = old0 + 24000, old0 + 25800
+        old_e, old_f = old0 + 28000, old0 + 29800
+        recent_key = f"M1|{recent_a}|{recent_b}"
+        with mgr.lock:
+            mgr.state["fail"].update({
+                f"M1|{old_a}|{old_b}": {"count": 1, "last": old_a, "err": "expired"},
+                f"M1|{old_c}|{old_d}": {"count": 1, "last": old_c, "local_path": str(local_ok)},
+                f"M1|{old_e}|{old_f}": {"count": 1, "last": old_e, "status": "up_fail", "local_path": str(local_ok)},
+                recent_key: {"count": 1, "last": recent_a, "err": "still valid"},
+            })
+            mgr._state_dirty = True
+        mgr._save_state(force=True)
+        res = mgr.clear_expired_fail_records()
+        self.assertEqual(res["state_removed"], 1)
+        self.assertGreaterEqual(res["log_removed"], 1)
+        self.assertNotIn(f"M1|{old_a}|{old_b}", mgr.state["fail"])
+        self.assertIn(f"M1|{old_c}|{old_d}", mgr.state["fail"])
+        self.assertIn(f"M1|{old_e}|{old_f}", mgr.state["fail"])
+        self.assertIn(recent_key, mgr.state["fail"])
+        saved_state = json.loads(Path(mgr.state_file).read_text(encoding="utf-8"))
+        self.assertNotIn(f"M1|{old_a}|{old_b}", saved_state["fail"])
+        # 磁盘归档日志：仅移除超期无本地 pull_fail，成功/up_fail/有本地/有效期内失败全部保留
+        remaining = [json.loads(line) for line in Path(mgr.log_file).read_text(encoding="utf-8").splitlines() if line.strip()]
+        statuses_starts = [(r.get("status"), int(r.get("start") or 0)) for r in remaining]
+        self.assertNotIn(("pull_fail", old0 + 600), statuses_starts)
+        self.assertIn(("up_fail", old0 + 3600), statuses_starts)
+        self.assertIn(("pull_fail", old0 + 7200), statuses_starts)
+        self.assertIn(("ok", old0 + 10800), statuses_starts)
+        self.assertIn(("recovered", old0 + 14400), statuses_starts)
+        self.assertFalse(Path(mgr.log_file + ".tmp").exists())
+        mgr.stop()
+
+        # ---- pending 去重：done 覆盖跳过 + 80% 重叠保留较新 + 不超 48 格 ----
+        mgr2 = camera_backup.CameraBackupManager(
+            data_dir=str(self.base / "bk_t11_pending"),
+            yk=_FakeYdkjClient(),
+            transfer_engine=self.engine,
+            ffmpeg_getter=lambda: "fake_ffmpeg",
+            names_getter=lambda: {"M1": "正大门"},
+            log_cb=lambda _m: None,
+        )
+        date = time.strftime("%Y-%m-%d", time.localtime(time.time() - 86400))
+        d0, _d1 = mgr2._day_range(date)
+        with mgr2.lock:
+            mgr2.state["done"][f"M1|{d0}|{d0 + 1800}"] = {
+                "ts": int(time.time()), "bytes": 1000, "cloud": "ok", "name": "正大门",
+                "remote": f"/摄像头回放/正大门/{date}/0000-0030.mp4",
+            }
+            mgr2.state["done"][f"M1|{d0 + 1800}|{d0 + 3600}"] = {
+                "ts": int(time.time()), "bytes": 1000, "cloud": "ok", "name": "正大门",
+                "remote": f"/摄像头回放/正大门/{date}/0030-0100.mp4",
+            }
+        seq = {"n": 0}
+
+        def _pending_row(a, b, ts_val):
+            seq["n"] += 1
+            span = time.strftime("%H%M", time.localtime(int(a))) + "-" + time.strftime("%H%M", time.localtime(int(b)))
+            fn = f"cam__正大门__{date}__{span}__M1_{int(a)}_{int(b)}.mp4"
+            fp = Path(self.engine.staging_dir) / fn
+            fp.write_bytes(b"P" * 1024)
+            cpath = f"/摄像头回放/正大门/{date}/{fn}"
+            jkey = mgr2.transfer.journal.make_key("acc", cpath, str(fp))
+            mgr2.transfer.journal.register_intent(
+                key=jkey, account="acc", local_path=str(fp),
+                cloud_dir=f"/摄像头回放/正大门/{date}", cloud_name=fn,
+                size=1024, scope="backup", overwrite_mode="skip_if_larger",
+                delete_local_on_success=True,
+                backup_meta={"job_key": f"M1|{a}|{b}", "mac": "M1", "start": int(a), "end": int(b), "name": "正大门"},
+            )
+            tid = mgr2.transfer.board.begin(
+                direction="上传", name=fn, total=1024, cloud_path=cpath, local_path=str(fp),
+                scope="backup", state="queued", account="acc", journal_key=jkey,
+            )
+            with mgr2.transfer.board._lock:
+                mgr2.transfer.board._tasks[tid]["created"] = ts_val
+                mgr2.transfer.board._tasks[tid]["updated"] = ts_val
+            return tid
+
+        # 覆盖在 done 区间内的 pending -> 跳过
+        _pending_row(d0 + 60, d0 + 1200, 1000)
+        # 重叠 >=80% 的两条 pending -> 保留较新的 3720→5520，丢弃旧的 3600→5400
+        _pending_row(d0 + 3600, d0 + 5400, 1000)
+        _pending_row(d0 + 3720, d0 + 5520, 2000)
+        # 独立待传
+        _pending_row(d0 + 7200, d0 + 9000, 1500)
+        report = mgr2.get_daily_upload_report(date)
+        pending_recs = [r for r in report["records"] if r["status"] == "pending"]
+        self.assertEqual(report["kpi"]["pending"], 2)
+        self.assertEqual(len(pending_recs), 2)
+        self.assertTrue(any(int(r["start"]) == d0 + 3720 for r in pending_recs), "重叠 pending 必须保留较新的一条")
+        self.assertFalse(any(int(r["start"]) == d0 + 3600 for r in pending_recs), "旧重叠 pending 必须去重")
+        self.assertFalse(any(int(r["start"]) == d0 + 60 for r in pending_recs), "done 已覆盖的 pending 必须跳过")
+        self.assertEqual(report["kpi"]["ok"], 2)
+        self.assertLessEqual(report["kpi"]["ok"] + report["kpi"]["recovered"] + report["kpi"]["pending"], report["kpi"]["expected"])
+        mgr2.stop()
+
+    def test_task011_log_state_stats_journal_overflow_guards(self):
+        """TASK-011 D：fail 5000 上限、180 天 daily、登录字段 50 条原子写、board/journal 上限、钉钉回写原子无损。"""
+        yk = _FakeYdkjClient()
+        mgr = camera_backup.CameraBackupManager(
+            data_dir=str(self.base / "bk_t11_guard"),
+            yk=yk,
+            transfer_engine=self.engine,
+            ffmpeg_getter=lambda: "fake_ffmpeg",
+            log_cb=lambda _m: None,
+        )
+        now = time.time()
+        base_ts = int(now) - 10000
+        with mgr.lock:
+            for i in range(camera_backup.STATE_MAX_FAIL + 5):
+                a = base_ts + i
+                b = a + 600
+                mgr.state["fail"][f"M1|{a}|{b}"] = {"count": 1, "last": i + 1, "err": f"f{i}", "name": "客厅"}
+            mgr._state_dirty = True
+        mgr._prune_state(now)
+        self.assertEqual(len(mgr.state["fail"]), camera_backup.STATE_MAX_FAIL)
+        self.assertNotIn(f"M1|{base_ts}|{base_ts + 600}", mgr.state["fail"])
+        self.assertIn(f"M1|{base_ts + camera_backup.STATE_MAX_FAIL + 4}|{base_ts + camera_backup.STATE_MAX_FAIL + 604}", mgr.state["fail"])
+        # archive log 有界读取 + 钉钉回写原子不损文件
+        mgr._append_log({
+            "ts": int(now), "day": time.strftime("%Y-%m-%d"), "mac": "M2", "name": "大门",
+            "start": base_ts, "end": base_ts + 1800, "status": "up_fail", "err": "mock",
+        })
+        before = [json.loads(x) for x in Path(mgr.log_file).read_text(encoding="utf-8").splitlines() if x.strip()]
+        mgr._on_dingtalk_failure_notified([{"mac": "M2", "start": base_ts, "end": base_ts + 1800}])
+        after = [json.loads(x) for x in Path(mgr.log_file).read_text(encoding="utf-8").splitlines() if x.strip()]
+        self.assertEqual(len(before), len(after))
+        self.assertTrue(after[-1]["dingtalk_notified"])
+        self.assertFalse(Path(mgr.log_file + ".tmp").exists())
+        # 大文件有界读取不崩溃（尾部保留最新记录）
+        big_path = Path(mgr.log_file + ".1")
+        with open(big_path, "wb") as f:
+            f.write(b"x" * (camera_backup.LOG_MAX_BYTES + 4096))
+            f.write(b"\n")
+            f.write((json.dumps({"status": "ok", "ts": int(now), "day": time.strftime("%Y-%m-%d")}) + "\n").encode("utf-8"))
+        recs = mgr._read_archive_log_records()
+        self.assertTrue(any(r.get("status") == "ok" for r in recs if int(r.get("ts") or 0) == int(now)))
+        mgr.stop()
+
+        # TransferStats daily 仅保留最近 180 天并持久化
+        stats_path = self.base / "stats_overflow.json"
+        st = direct_transfer.TransferStats(str(stats_path))
+        daily = {}
+        for i in range(200):
+            ds = time.strftime("%Y-%m-%d", time.localtime(now - (200 - i) * 86400))
+            daily[ds] = {"up": i, "down": i * 2, "ydkj_down": i * 3}
+        st._data["daily"] = daily
+        st.add("上传", 123, force_save=True)
+        snap = st.snapshot()
+        self.assertLessEqual(len(snap["daily"]), 180)
+        self.assertEqual(len(snap["daily"]), 180)
+        oldest_kept = sorted(daily.keys())[-179]
+        self.assertIn(oldest_kept, snap["daily"])
+        self.assertNotIn(sorted(daily.keys())[0], snap["daily"])
+        today_str = time.strftime("%Y-%m-%d")
+        self.assertEqual(snap["daily"][today_str]["up"], 123)
+        reloaded = direct_transfer.TransferStats(str(stats_path)).snapshot()
+        self.assertEqual(len(reloaded["daily"]), 180)
+        self.assertEqual(reloaded["daily"][today_str]["up"], 123)
+
+        # ydkj_login_fields 最多 50 条 + 原子写无 tmp 残留
+        ydkj_core._record_login_fields(
+            str(self.base / "ydkj_state.json"), "tag0", {"phone": "13900001111", "token": "secret_token_xyz"}
+        )
+        for i in range(1, 56):
+            ydkj_core._record_login_fields(
+                str(self.base / "ydkj_state.json"), f"tag{i}", {"phone": "13900001111", "token": "secret_token_xyz", "i": i}
+            )
+        fields_path = self.base / "ydkj_login_fields.json"
+        rows = json.loads(fields_path.read_text(encoding="utf-8"))
+        self.assertEqual(len(rows), 50)
+        self.assertEqual(rows[-1]["tag"], "tag55")
+        self.assertEqual(rows[0]["tag"], "tag6")
+        self.assertFalse(Path(str(fields_path) + ".tmp").exists())
+        self.assertNotIn("secret_token_xyz", fields_path.read_text(encoding="utf-8"))
+
+        # TransferBoard.set_state 进入终态也触发 MAX_BOARD_ROWS 裁剪
+        with mock.patch.object(direct_transfer, "MAX_BOARD_ROWS", 3):
+            b2 = direct_transfer.TransferBoard(self.stats)
+            tids = [b2.begin("上传", f"f{i}.mp4", 100, state="active") for i in range(6)]
+            self.assertEqual(len(b2._tasks), 6)
+            for tid in tids[:3]:
+                b2.set_state(tid, "done")
+            self.assertLessEqual(len(b2._tasks), 3)
+
+        # DirectUploadJournal 自动清孤儿并保留仍有本地缓存的未完成断点
+        with mock.patch.object(direct_transfer, "JOURNAL_MAX_ENTRIES", 3):
+            jpath = self.base / "journal_guard.json"
+            j2 = direct_transfer.DirectUploadJournal(str(jpath))
+            valid_files = []
+            for i in range(2):
+                fp = self.base / f"j_valid_{i}.mp4"
+                fp.write_bytes(b"J" * 512)
+                valid_files.append(str(fp))
+                j2.register_intent(
+                    key=f"k_valid_{i}", account="acc", local_path=str(fp),
+                    cloud_dir="/摄像头回放", cloud_name=f"v{i}.mp4", size=512, scope="backup",
+                )
+            for i in range(4):
+                j2.register_intent(
+                    key=f"k_orphan_{i}", account="acc", local_path=str(self.base / f"missing_{i}.mp4"),
+                    cloud_dir="/摄像头回放", cloud_name=f"o{i}.mp4", size=512, scope="backup",
+                )
+            keys = set(j2.tasks.keys())
+            self.assertTrue({"k_valid_0", "k_valid_1"}.issubset(keys), "仍有本地待传缓存的断点绝不能删")
+            self.assertLessEqual(len(keys), 3)
+            for t in j2.tasks.values():
+                self.assertTrue(os.path.isfile(t.get("local_path") or ""))
+            self.assertFalse(any(k.startswith("k_orphan_") for k in keys))
+
+    def test_task011_upload_records_ui_expired_handling_offscreen(self):
+        """TASK-011 C/E：离屏验证 expired 灰标/不进失败中心/清理按钮刷新/Timeline 灰格与 _style_table 对齐。"""
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        import logging
+        import app
+        from PySide6.QtCore import Qt
+        from PySide6.QtWidgets import QApplication, QPushButton, QTableWidget
+
+        qapp = QApplication.instance() or QApplication([])
+        try:
+            # _style_table 默认表头左对齐 + center_cols 居中
+            tbl = QTableWidget()
+            app._style_table(tbl, ["左对齐", "居中列", "普通列"], stretch_cols=(0,), center_cols=(1,))
+            self.assertTrue(bool(tbl.horizontalHeader().defaultAlignment() & Qt.AlignLeft))
+            self.assertTrue(bool(tbl.horizontalHeader().defaultAlignment() & Qt.AlignVCenter))
+            self.assertTrue(bool(tbl.horizontalHeaderItem(1).textAlignment() & Qt.AlignHCenter))
+            self.assertFalse(bool(tbl.horizontalHeaderItem(0).textAlignment() & Qt.AlignHCenter))
+
+            # Timeline24hBar 识别 expired 为浅灰并提示保留期
+            bar = app.Timeline24hBar()
+            bar.set_cells(["expired"] + ["empty"] * 47)
+            self.assertEqual(bar.cells[0], "expired")
+            tip = app.Timeline24hBar._cell_tooltip(0, "expired")
+            self.assertIn("已过期（超爱家云存保留期）", tip)
+            self.assertNotEqual(app.TIMELINE_COLORS["expired"], app.TIMELINE_COLORS["fail"])
+            bar.resize(360, 22)
+            bar.show()
+            qapp.processEvents()
+            self.assertFalse(bar.grab().isNull())
+
+            ui_data = self.base / "ui_t11"
+            with mock.patch.object(app, "DATA_DIR", ui_data):
+                win = app.MainWindow()
+                win.show()
+                qapp.processEvents()
+                try:
+                    date = time.strftime("%Y-%m-%d")
+                    day0, _day1 = win.backup._day_range(date)
+                    records = [
+                        {"ts": int(time.time()), "time_str": "2026-12-18 00:05:00", "mac": "M1", "name": "正大门",
+                         "start": day0, "end": day0 + 1800, "slice": "00:00 → 00:30", "source": "continuous",
+                         "bytes": 1000, "elapsed": 0.0, "status": "ok", "cloud_path": "/x/a.mp4", "local_path": "",
+                         "err": "", "retry_hint": "", "dingtalk_notified": True},
+                        {"ts": int(time.time()), "time_str": "2026-12-18 00:30:00", "mac": "M1", "name": "正大门",
+                         "start": day0 + 1800, "end": day0 + 3600, "slice": "00:30 → 01:00", "source": "continuous",
+                         "bytes": 0, "elapsed": 0.0, "status": "expired", "cloud_path": "", "local_path": "",
+                         "err": "超期拉流失败", "retry_hint": "已超过爱家云存保留期，云端录像已过期删除", "dingtalk_notified": False},
+                        {"ts": int(time.time()), "time_str": "2026-12-18 01:00:00", "mac": "M1", "name": "正大门",
+                         "start": day0 + 3600, "end": day0 + 5400, "slice": "01:00 → 01:30", "source": "continuous",
+                         "bytes": 0, "elapsed": 0.0, "status": "pull_fail", "cloud_path": "", "local_path": "",
+                         "err": "真实拉流失败", "retry_hint": "点击「重传」可重新入队拉流/续传", "dingtalk_notified": False},
+                    ]
+                    timeline = ["ok", "expired", "fail"] + ["empty"] * 45
+                    report = {
+                        "date": date, "available_dates": [date],
+                        "kpi": {"expected": 48, "ok": 1, "recovered": 0, "pending": 0, "pull_fail": 1,
+                                "up_fail": 0, "total_fail": 1, "failed": 1, "expired": 1,
+                                "total_bytes": 1000, "cameras_count": 1},
+                        "per_camera": [{
+                            "mac": "M1", "name": "正大门", "expected": 48, "ok": 1, "recovered": 0,
+                            "pending": 0, "fail": 1, "expired": 1, "bytes": 1000, "rate_pct": 2.1,
+                            "timeline_48": timeline,
+                        }],
+                        "records": records,
+                        "failed_folder": {"path": str(ui_data / "failed_uploads"), "file_count": 0, "total_bytes": 0},
+                    }
+                    calls = {"clear": 0}
+                    with mock.patch.object(win.backup, "get_daily_upload_report", return_value=report):
+                        with mock.patch.object(
+                            win.backup, "clear_expired_fail_records",
+                            side_effect=lambda: (calls.__setitem__("clear", calls["clear"] + 1) or
+                                                 {"ok": True, "removed": 2, "state_removed": 1, "log_removed": 1}),
+                        ):
+                            messages = []
+                            with mock.patch.object(app.QMessageBox, "information", side_effect=lambda *a, **kw: messages.append(a[2] if len(a) > 2 else "")):
+                                win._refresh_upload_records_ui(force=True)
+                                qapp.processEvents()
+                                self.assertEqual(win.lbl_ur_kpi_fail.text(), "1")
+                                self.assertIn("已过期 1 条", win.lbl_ur_kpi_fail.toolTip())
+
+                                # 逐片流水：expired 灰标、无重传按钮；真实失败仍红色
+                                status_rows = {}
+                                for r in range(win.tbl_ur_records.rowCount()):
+                                    it = win.tbl_ur_records.item(r, 4)
+                                    status_rows[it.text()] = r
+                                self.assertIn("已过期", status_rows)
+                                exp_r = status_rows["已过期"]
+                                self.assertEqual(win.tbl_ur_records.item(exp_r, 4).foreground().color().name().upper(), "#86868B")
+                                exp_btns = [b.text() for b in win.tbl_ur_records.cellWidget(exp_r, 7).findChildren(QPushButton)]
+                                self.assertNotIn("重传", exp_btns, "expired 行不得渲染无效重传按钮")
+                                fail_r = status_rows["拉流失败"]
+                                self.assertEqual(win.tbl_ur_records.item(fail_r, 4).foreground().color().name().upper(), "#FF3B30")
+                                fail_btns = [b.text() for b in win.tbl_ur_records.cellWidget(fail_r, 7).findChildren(QPushButton)]
+                                self.assertIn("重传", fail_btns)
+
+                                # 失败中心只展示真实 pull_fail/up_fail，不含 expired
+                                win._ur_update_failed_center()
+                                qapp.processEvents()
+                                self.assertEqual(win.tbl_ur_failed.rowCount(), 1)
+                                self.assertEqual(win.tbl_ur_failed.item(0, 3).text(), "拉流失败")
+                                self.assertEqual(win._ur_failed_records[0]["status"], "pull_fail")
+
+                                # 摄像头汇总中的 24h 覆盖轴可安全渲染 expired 灰格
+                                win._ur_render_camera_table()
+                                qapp.processEvents()
+                                cam_bar = win.tbl_ur_cameras.cellWidget(0, 7)
+                                self.assertIsInstance(cam_bar, app.Timeline24hBar)
+                                self.assertEqual(cam_bar.cells[1], "expired")
+                                self.assertFalse(cam_bar.grab().isNull())
+
+                                # 清理按钮可调用并刷新
+                                self.assertIn("清理已过期记录", win.btn_ur_clear_expired.text())
+                                win._ur_last_refresh = 0.0
+                                win.btn_ur_clear_expired.click()
+                                qapp.processEvents()
+                                self.assertEqual(calls["clear"], 1)
+                                self.assertGreater(win._ur_last_refresh, 0.0)
+                                self.assertTrue(any("已清理 2 条超期拉流失败记录" in m for m in messages))
+
+                            # 几何无裁切
+                            win._switch_page(2)
+                            qapp.processEvents()
+                            page = win.stack.widget(2)
+                            self.assertLessEqual(page.minimumSizeHint().width(), page.width())
+                            self.assertLessEqual(page.minimumSizeHint().height(), page.height())
+                            for i in range(win.ur_tabs.count()):
+                                win.ur_tabs.setCurrentIndex(i)
+                                qapp.processEvents()
+                                sub = win.ur_tabs.widget(i)
+                                self.assertLessEqual(sub.minimumSizeHint().width(), sub.width(), f"上传记录子视图{i}宽度裁切")
+                                self.assertLessEqual(sub.minimumSizeHint().height(), sub.height(), f"上传记录子视图{i}高度裁切")
+                finally:
+                    win._force_quit = True
+                    try:
+                        win.close()
+                    except Exception:
+                        pass
+                    qapp.processEvents()
+                    try:
+                        win._shutdown_engines()
+                    except Exception:
+                        pass
+        finally:
+            for h in list(logging.getLogger().handlers):
+                fn = getattr(h, "baseFilename", "")
+                if fn.startswith(str(self.base)):
+                    try:
+                        h.close()
+                    except Exception:
+                        pass
+                    logging.getLogger().removeHandler(h)
+
+    def test_task011_no_3min_micro_slices_chunked_playback_and_live_tail(self):
+        """TASK-011 F：72h 回放自动分片合并连续段；实时录制尾片不按 3 分钟切碎；停录短尾仍立刻补齐。"""
+        # 1) YdkjClient 72h 查询自动分 3 次 <=24h 查询并合并连续段
+        calls = []
+        c = ydkj_core.YdkjClient()
+
+        def fake_vss_post(path, payload, device_id, token):
+            st, ed = int(payload["startTime"]), int(payload["endTime"])
+            calls.append((st, ed))
+            self.assertLessEqual(ed - st, 86400, "单次 /playback/getLiveChannel 查询跨度不得超过 24 小时")
+            # 模拟服务端单次最多返回 24h
+            srv_end = min(ed, st + 86400)
+            return {"code": 0, "data": [{"start_time": st, "end_time": srv_end}]}
+
+        ws = 1800000000
+        we = ws + 72 * 3600
+        with mock.patch.object(ydkj_core, "vss_post", side_effect=fake_vss_post):
+            segs = c.get_playback_channels("MAC1", ws, we)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual([b - a for a, b in calls], [86400, 86400, 86400])
+        self.assertEqual(len(segs), 1, "分片边界连续/重叠 <=2s 必须合并为 1 条完整段，绝不出现 24h 断崖")
+        self.assertEqual((segs[0]["start_time"], segs[0]["end_time"]), (ws, we))
+
+        # 跨分片重叠/间隔 <=2s 合并，大间隔保留多段
+        def fake_vss_post2(path, payload, device_id, token):
+            st, ed = int(payload["startTime"]), int(payload["endTime"])
+            if st == ws:
+                return {"code": 0, "data": [{"startTime": st, "endTime": st + 86400}]}
+            if st == ws + 86400:
+                return {"code": 0, "data": [{"startTime": st + 2, "endTime": st + 1000},
+                                            {"startTime": st + 5000, "endTime": st + 6000}]}
+            return {"code": 0, "data": []}
+
+        with mock.patch.object(ydkj_core, "vss_post", side_effect=fake_vss_post2):
+            segs2 = c.get_playback_channels("MAC1", ws, ws + 2 * 86400)
+        self.assertEqual(len(segs2), 2)
+        self.assertEqual(segs2[0]["end_time"], ws + 86400 + 1000)
+        self.assertEqual(segs2[1]["start_time"], ws + 86400 + 5000)
+        self.assertEqual(segs2[1]["end_time"], ws + 86400 + 6000)
+
+        # 2) 连续 3 次扫描（每 3 分钟前进）：持续录制下只切完整 30 分钟整点片，绝不出 3 分钟小片
+        yk = _FakeYdkjClient()
+        mac = "AABBCCDDEEFF"
+        yk.get_devices = lambda force=True: [{"mac_id": mac, "mac_name": "正大门", "cloud_status": 1}]
+        mgr = camera_backup.CameraBackupManager(
+            data_dir=str(self.base / "bk_t11_3min"),
+            yk=yk,
+            transfer_engine=self.engine,
+            ffmpeg_getter=lambda: "fake_ffmpeg",
+            names_getter=lambda: {mac: "正大门"},
+            log_cb=lambda _m: None,
+        )
+        mgr.set_config({
+            "slice_min": 30, "safe_minutes": 10, "retain_days": 3, "scan_min": 3,
+            "retry_delay_min": 3, "min_free_gb": 1, "tmp_max_gb": 2,
+        })
+        date = time.strftime("%Y-%m-%d")
+        day0 = int(time.mktime(time.strptime(date + " 00:00:00", "%Y-%m-%d %H:%M:%S")))
+        seg_start = day0 + 19 * 3600 + 30 * 60  # 19:30 整点网格
+        ctl = {"we": seg_start + 27 * 60, "e0_mode": "eq"}  # 19:57
+
+        def fake_channels(m, start, end):
+            we_cur = ctl["we"]
+            e0 = we_cur if ctl["e0_mode"] == "eq" else we_cur + 180
+            return [{"start_time": seg_start, "end_time": e0}]
+
+        yk.get_playback_channels = fake_channels
+        mgr._scan_window = lambda now_, cfg, deep=False: (seg_start, ctl["we"])
+
+        def queued_slices():
+            out = []
+            for k in list(mgr.queued):
+                parts = str(k).split("|")
+                if len(parts) == 3 and parts[0] == mac:
+                    out.append((int(parts[1]), int(parts[2])))
+            return sorted(out)
+
+        with mock.patch.object(mgr, "_ensure_workers"):
+            # Scan1 19:57（e0 == we）：正在录制尾片不足 30 分钟 -> 不入队任何 3 分钟小片
+            r1 = mgr.scan_once()
+            self.assertTrue(r1["ok"], r1)
+            self.assertEqual(queued_slices(), [], "持续录制中的 19:30→19:57 尾片不得切成 3 分钟小片")
+            # Scan2 20:00（e0 > we）：跨过 30 分钟整点网格 -> 仅切出完整 19:30→20:00
+            ctl["we"] = seg_start + 30 * 60
+            ctl["e0_mode"] = "gt"
+            r2 = mgr.scan_once()
+            self.assertTrue(r2["ok"], r2)
+            self.assertEqual(queued_slices(), [(seg_start, seg_start + 1800)], "只允许整点网格完整 30 分钟切片")
+            # Scan3 20:03（e0 == we）：新尾片 20:00→20:03 仍在录制 -> 等待录满，绝不产生 3 分钟小片
+            ctl["we"] = seg_start + 33 * 60
+            ctl["e0_mode"] = "eq"
+            r3 = mgr.scan_once()
+            self.assertTrue(r3["ok"], r3)
+            self.assertEqual(queued_slices(), [(seg_start, seg_start + 1800)])
+            # Scan4 20:30 -> 再切下一完整整点片
+            ctl["we"] = seg_start + 60 * 60
+            ctl["e0_mode"] = "gt"
+            r4 = mgr.scan_once()
+            self.assertTrue(r4["ok"], r4)
+            self.assertEqual(
+                queued_slices(),
+                [(seg_start, seg_start + 1800), (seg_start + 1800, seg_start + 3600)],
+            )
+
+            # 3) 真正停录超过 60 秒的短尾片（e0 < we - 60）必须一秒不漏立刻入队
+            mgr.queued.clear()
+            stop_start = day0 + 21 * 3600
+            stop_end = stop_start + 180  # 21:00→21:03 真停录短尾
+            ctl["we"] = stop_start + 7 * 60  # 21:07，e0=21:03 < we-60
+            yk.get_playback_channels = lambda m, start, end: [{"start_time": stop_start, "end_time": stop_end}]
+            mgr._scan_window = lambda now_, cfg, deep=False: (day0 + 18 * 3600, ctl["we"])
+            r5 = mgr.scan_once()
+            self.assertTrue(r5["ok"], r5)
+            self.assertEqual(queued_slices(), [(stop_start, stop_end)], "真正停录的短尾片必须立刻补齐")
+        mgr.stop()
+
+    def test_task011_board_active_first_and_exact_retain_guard(self):
+        """TASK-011 补充验收：1) TransferBoard.snapshot 正在直传绝对置顶；2) 按 retain_days 精确到秒全入口拦截超期拉流。"""
+        # 1) 正在直传（active）在 600 个排队任务下必须置顶，queued 按最老优先升序
+        stats = direct_transfer.MonthlyStats(str(self.base / "st_order.json"))
+        board = direct_transfer.TransferBoard(stats)
+        tid_active = board.begin("上传", "first_active.mp4", 1024, cloud_path="/cam/1.mp4", account="acc1", scope="backup")
+        board.set_state(tid_active, "active")
+        tid_q1 = board.begin("上传", "next_queued.mp4", 1024, cloud_path="/cam/2.mp4", account="acc1", scope="backup")
+        for i in range(3, 603):
+            board.begin("上传", f"q_{i}.mp4", 1024, cloud_path=f"/cam/{i}.mp4", account="acc1", scope="backup")
+        snap = board.snapshot(scope="backup")
+        self.assertEqual(len(snap), 602, "活跃与排队中的全部 602 个任务不得被裁剪")
+        self.assertEqual(snap[0]["id"], tid_active, "正在直传的任务必须排在最顶端")
+        self.assertEqual(snap[1]["id"], tid_q1, "排队任务应按最早先传顺序紧随其后")
+
+        # 2) 按云存储保留天数精确到秒拦截：backup_day / redownload / retry_single_slice / retry_failed_for_day 绝不拉超期录像
+        yk = _FakeYdkjClient()
+        mac = "MAC_RET"
+        yk.get_devices = lambda force=True: [{"mac_id": mac, "mac_name": "门右", "cloud_status": 1}]
+        mgr = camera_backup.CameraBackupManager(
+            data_dir=str(self.base / "bk_t11_ret"),
+            yk=yk,
+            transfer_engine=self.engine,
+            ffmpeg_getter=lambda: "fake_ffmpeg",
+            names_getter=lambda: {mac: "门右"},
+            log_cb=lambda _m: None,
+        )
+        mgr.set_config({"retain_days": 3, "min_free_gb": 1})
+        now = int(time.time())
+        expired_start = now - 3 * 86400 - 10  # 刚好超 3 天 10 秒
+        expired_end = expired_start + 1800
+        self.assertTrue(mgr._is_beyond_retain(expired_start, margin_sec=0))
+        self.assertFalse(mgr._is_beyond_retain(now - 2 * 86400, margin_sec=180))
+
+        # backup_day 查 5 天前整日直接拦截，不调拉流
+        old_day = time.strftime("%Y-%m-%d", time.localtime(now - 5 * 86400))
+        r_bd = mgr.backup_day(old_day)
+        self.assertTrue(r_bd["ok"])
+        self.assertEqual(r_bd["queued"], 0)
+        self.assertIn("已超过云存保留期", r_bd.get("msg", ""))
+
+        # redownload 精确拒绝超期片段
+        r_rd = mgr.redownload(f"{mac}|{expired_start}|{expired_end}")
+        self.assertFalse(r_rd["ok"])
+        self.assertIn("已超过云存保留期", r_rd.get("msg", ""))
+
+        # retry_single_slice 对无本地文件的超期拉流失败拒绝入队
+        self.assertFalse(mgr.retry_single_slice(mac, expired_start, expired_end))
+        self.assertEqual(len(mgr.queued), 0)
+
+        # retry_failed_for_day 跳过超期 pull_fail
+        exp_day = time.strftime("%Y-%m-%d", time.localtime(expired_start))
+        mgr.state["fail"][f"{mac}|{expired_start}|{expired_end}"] = {"count": 1, "last": now - 100, "name": "门右"}
+        self.assertEqual(mgr.retry_failed_for_day(exp_day, mac=mac), 0)
+        self.assertEqual(len(mgr.queued), 0)
+        mgr.stop()
+
+    def test_task011_purge_scope_and_cleanup_short_fragments(self):
+        """验证：1) purge_scope 显式清空待传队列并安全删监控缓存、不碰手动原文件；2) 清理云盘 <10 分钟碎片仅动有效期内且走回收站。"""
+        # 1) purge_scope 测试
+        staging_f = Path(self.engine.staging_dir) / "cam__门右__2026-12-16__1957-2000__MAC1_100_280.mp4"
+        staging_f.write_bytes(b"X" * 4096)
+        user_f = self.base / "user_important.mp4"
+        user_f.write_bytes(b"U" * 2048)
+
+        jk_bk = "bk_purge_key_1"
+        self.engine.journal.register_intent(
+            jk_bk,
+            account="acc1",
+            local_path=str(staging_f),
+            cloud_dir="/摄像头回放/门右/2026-12-16",
+            cloud_name="1957-2000.mp4",
+            size=4096,
+            scope="backup",
+            delete_local_on_success=True,
+        )
+        tid_bk = self.engine.board.begin(
+            "上传", "1957-2000.mp4", 4096,
+            cloud_path="/摄像头回放/门右/2026-12-16/1957-2000.mp4",
+            local_path=str(staging_f), scope="backup", state="queued",
+            account="acc1", journal_key=jk_bk,
+        )
+        tid_norm = self.engine.board.begin(
+            "上传", "user_important.mp4", 2048,
+            cloud_path="/user_important.mp4",
+            local_path=str(user_f), scope="normal", state="queued",
+            account="acc1",
+        )
+        # 清空监控待传队列：删 staging 缓存与账本，不影响手动任务与用户原文件
+        r_bk = self.engine.purge_scope("backup", delete_backup_cache=True)
+        self.assertGreaterEqual(r_bk["cancelled"], 1)
+        self.assertEqual(r_bk["deleted_files"], 1)
+        self.assertFalse(staging_f.exists(), "监控 staging 缓存应被安全删除")
+        self.assertEqual(self.engine.journal.pending_tasks(scope="backup"), [])
+        self.assertTrue(user_f.exists(), "用户原文件绝不可被删除")
+        self.assertIsNotNone(self.engine.board.get_task(tid_norm))
+
+        # 清空手动队列：取消任务但绝不删用户原文件
+        r_nm = self.engine.purge_scope("normal", delete_backup_cache=False)
+        self.assertGreaterEqual(r_nm["cancelled"], 1)
+        self.assertEqual(r_nm["deleted_files"], 0)
+        self.assertTrue(user_f.exists(), "清空手动队列绝不可删除用户本地原文件")
+        self.assertIsNone(self.engine.board.get_task(tid_bk))
+
+        # 2) cleanup_short_fragments_and_repull 测试
+        yk = _FakeYdkjClient()
+        mac = "MAC_FRAG"
+        yk.get_devices = lambda force=True: [{"mac_id": mac, "mac_name": "门右", "cloud_status": 1}]
+        mgr = camera_backup.CameraBackupManager(
+            data_dir=str(self.base / "bk_t11_frag"),
+            yk=yk,
+            transfer_engine=self.engine,
+            ffmpeg_getter=lambda: "fake_ffmpeg",
+            names_getter=lambda: {mac: "门右"},
+            log_cb=lambda _m: None,
+        )
+        mgr.set_config({"retain_days": 3, "min_free_gb": 1})
+        now = int(time.time())
+        # a) 1 天前的 3 分钟碎片 -> 应被识别并移入回收站
+        k_frag_ok = f"{mac}|{now - 86400}|{now - 86400 + 180}"
+        # b) 1 天前的 30 分钟正常片 -> 绝不动
+        k_full = f"{mac}|{now - 86400 + 1800}|{now - 86400 + 3600}"
+        # c) 距过期只剩 30 分钟的临期 3 分钟碎片 -> 安全底线(<2h)绝不动！
+        k_near_exp = f"{mac}|{now - 3 * 86400 + 1800}|{now - 3 * 86400 + 1980}"
+        mgr.state["done"][k_frag_ok] = {"bytes": 20 * 1024 * 1024, "file_id": "fid_frag_1", "remote": "/摄像头回放/门右/d/1957-2000.mp4"}
+        mgr.state["done"][k_full] = {"bytes": 150 * 1024 * 1024, "file_id": "fid_full_1", "remote": "/摄像头回放/门右/d/2000-2030.mp4"}
+        mgr.state["done"][k_near_exp] = {"bytes": 15 * 1024 * 1024, "file_id": "fid_near_1", "remote": "/摄像头回放/门右/d/0000-0003.mp4"}
+
+        prev = mgr.cleanup_short_fragments_and_repull(max_minutes=10, dry_run=True)
+        self.assertTrue(prev["ok"])
+        self.assertEqual(prev["count"], 1, "只应选中安全有效期内 <10 分钟的碎片")
+
+        trashed_batches = []
+        fake_client = mock.MagicMock()
+        fake_client.trash.side_effect = lambda ids: trashed_batches.append(list(ids))
+        with mock.patch.object(mgr, "resolve_target", return_value={"account": "acc1", "client": fake_client, "cloud_root": "/摄像头回放"}), \
+             mock.patch.object(mgr, "scan_once", return_value={"ok": True, "queued": 1}) as m_scan:
+            res = mgr.cleanup_short_fragments_and_repull(max_minutes=10, dry_run=False)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["trashed"], 1)
+        self.assertEqual(res["removed"], 1)
+        self.assertEqual(res["requeued"], 1)
+        self.assertEqual(trashed_batches, [["fid_frag_1"]])
+        self.assertNotIn(k_frag_ok, mgr.state["done"])
+        self.assertIn(k_full, mgr.state["done"], "正常 30 分钟片绝不可动")
+        self.assertIn(k_near_exp, mgr.state["done"], "距过期不足 2 小时的临期碎片绝不可动")
+        m_scan.assert_called_once_with(force=True)
+        mgr.stop()
 
 
 if __name__ == "__main__":

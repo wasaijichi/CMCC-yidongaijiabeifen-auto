@@ -37,6 +37,9 @@ UPLOAD_PART_SIZE_HUGE = 512 * 1024 * 1024   # > 30GB 文件用 512MB 分片
 DOWNLOAD_CHUNK_SIZE = 512 * 1024            # 512KB 流式下载块
 SPEED_WINDOW = 5.0
 MAX_BOARD_ROWS = 500
+JOURNAL_MAX_ENTRIES = 2000
+STATS_DAILY_KEEP_DAYS = 180
+RETRY_QUEUE_MAX = 1000
 
 
 class TransferPaused(Exception):
@@ -50,15 +53,18 @@ class TransferCancelled(Exception):
 class _UploadRateLimiter:
     """线程安全的全局共享上传令牌桶限速器（多分片/多后台上传线程共享同一配额）。
 
-    - ``set_limit_mbs(mb_per_sec)``：设置全局上传上限（MB/s），``<= 0`` 表示不限速；
-    - ``acquire(nbytes, check_interrupt)``：按平滑令牌桶节奏消费字节，单次 sleep 步长
-      不超过 0.1s，并在每个步长前调用 ``check_interrupt``，保证暂停/取消可即时响应。
+    采用真实连续令牌桶（而非按单次 read 设独立 deadline），彻底消除 Windows
+    15.6ms 定时器粒度在 8KB 小块读取下导致限速暴跌至 0.5 MB/s 的严重偏差：
+    - ``set_limit_mbs(mb_per_sec)``：设置全局上传上限（MB/s，按 1024*1024 字节/秒，与界面显示一致），``<= 0`` 表示不限速；
+    - ``acquire(nbytes, check_interrupt)``：按真实经过时间连续补充令牌；单次 sleep 步长不超过 0.1s，
+      并在每个步长前调用 ``check_interrupt``，保证暂停/取消可即时响应且多并发误差控制在 ±2% 以内。
     """
 
     def __init__(self, limit_mbs: float = 0.0):
         self._lock = threading.Lock()
         self._rate_bps = 0.0
-        self._next_ts = 0.0
+        self._tokens = 0.0
+        self._last_ts = time.monotonic()
         self.set_limit_mbs(limit_mbs)
 
     def set_limit_mbs(self, mb_per_sec: float):
@@ -69,7 +75,8 @@ class _UploadRateLimiter:
         rate = max(0.0, val) * 1024.0 * 1024.0
         with self._lock:
             self._rate_bps = rate
-            self._next_ts = 0.0
+            self._last_ts = time.monotonic()
+            self._tokens = 0.0
 
     @property
     def limit_mbs(self) -> float:
@@ -77,31 +84,35 @@ class _UploadRateLimiter:
             return self._rate_bps / (1024.0 * 1024.0)
 
     def acquire(self, nbytes: int, check_interrupt: Optional[Callable[[], None]] = None):
-        n = int(nbytes or 0)
+        n = float(int(nbytes or 0))
         if n <= 0:
             return
+        with self._lock:
+            rate = self._rate_bps
+            if rate <= 0:
+                return
+            now = time.monotonic()
+            elapsed = max(0.0, now - self._last_ts)
+            self._last_ts = now
+            # 平滑窗口约 0.05s（下限 32KB）：至少覆盖 3 个 Windows 15.6ms 时钟滴答，高限速（如 50~100 MB/s）不截顶且不产生明显突发冲峰
+            burst = max(32768.0, rate * 0.05)
+            # 注意：若先前已被多并发透支（self._tokens < 0），按真实经过时间回补而不丢弃债务
+            self._tokens = min(burst, self._tokens + elapsed * rate)
+            self._tokens -= n
+            deficit = -self._tokens
+            if deficit <= 0.0:
+                return
+            deadline = now + (deficit / rate)
         while True:
+            if check_interrupt is not None:
+                check_interrupt()
             with self._lock:
-                rate = self._rate_bps
-                if rate <= 0:
+                if self._rate_bps <= 0:
                     return
-                now = time.monotonic()
-                if self._next_ts < now - 1.0:
-                    self._next_ts = now
-                start = max(now, self._next_ts)
-                self._next_ts = start + n / rate
-                deadline = self._next_ts
-            while True:
-                if check_interrupt is not None:
-                    check_interrupt()
-                with self._lock:
-                    if self._rate_bps <= 0:
-                        return
-                now = time.monotonic()
-                remain = deadline - now
-                if remain <= 0:
-                    return
-                time.sleep(min(0.1, remain))
+            remain = deadline - time.monotonic()
+            if remain <= 0:
+                return
+            time.sleep(min(0.1, remain))
 
 
 class _FileSlice:
@@ -500,12 +511,34 @@ class DirectUploadJournal:
                     dropped += 1
             if dropped:
                 log.info("上传续传账本清理 %d 条本地文件已不存在的记录", dropped)
+            self._trim_locked()
+            if dropped:
                 self._flush_locked()
         except Exception as exc:
             log.warning("加载直传续传账本失败: %s", exc)
 
+    def _trim_locked(self):
+        """账本安全上限：超限时优先清理本地缓存已不存在的孤儿条目，绝不删除仍有有效本地待传缓存的未完成断点。"""
+        if len(self.tasks) <= JOURNAL_MAX_ENTRIES:
+            return
+        ordered = sorted(
+            self.tasks.items(),
+            key=lambda kv: (float((kv[1] or {}).get("updated") or 0.0), float((kv[1] or {}).get("created") or 0.0), str(kv[0])),
+        )
+        # 超限时先清理全部孤儿条目，再按安全上限裁剪；仍有有效本地缓存的断点不删
+        for k, t in ordered:
+            lp = str((t or {}).get("local_path") or "")
+            if not lp or not os.path.isfile(lp):
+                self.tasks.pop(k, None)
+        if len(self.tasks) > JOURNAL_MAX_ENTRIES:
+            log.warning(
+                "上传续传账本仍有 %d 条有效本地缓存断点（超过软上限 %d），保留待传缓存不予删除",
+                len(self.tasks), JOURNAL_MAX_ENTRIES,
+            )
+
     def _flush_locked(self):
         try:
+            self._trim_locked()
             os.makedirs(os.path.dirname(self.path), exist_ok=True)
             tmp = self.path + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
@@ -769,13 +802,15 @@ class DirectDownloadJournal:
 
 
 class MonthlyStats:
-    """分通道实时累计流量统计（月度/今日持久化 + 本次运行内存统计，跨日/跨月自动归零）。
+    """分通道实时累计流量统计（月度/今日/最近180天daily持久化 + 本次运行内存统计）。
 
     通道划分：
     - 移动云盘直传上行：up / cloud_up（监控直传 + 手动上传）
     - 移动云盘直传下行：down / cloud_down（云盘文件下载）
     - 移动爱家拉流下行：ydkj_down（摄像头 HLS 云回放拉流）
     """
+
+    DAILY_KEEP_DAYS = STATS_DAILY_KEEP_DAYS
 
     def __init__(self, path: str):
         self.path = path
@@ -789,10 +824,21 @@ class MonthlyStats:
             "today_up": 0,
             "today_down": 0,
             "today_ydkj_down": 0,
+            "daily": {},
         }
         self._session = {"up": 0, "down": 0, "ydkj_down": 0}
         self._last_save = 0.0
         self._load()
+
+    def _trim_daily_locked(self):
+        daily = self._data.get("daily")
+        if not isinstance(daily, dict):
+            self._data["daily"] = {}
+            return
+        if len(daily) > self.DAILY_KEEP_DAYS:
+            keep_keys = sorted(str(k) for k in daily.keys())[-self.DAILY_KEEP_DAYS:]
+            keep_set = set(keep_keys)
+            self._data["daily"] = {k: v for k, v in daily.items() if str(k) in keep_set}
 
     def _load(self):
         try:
@@ -810,6 +856,20 @@ class MonthlyStats:
                 self._data["today_up"] = int(d.get("today_up") or 0)
                 self._data["today_down"] = int(d.get("today_down") or 0)
                 self._data["today_ydkj_down"] = int(d.get("today_ydkj_down") or 0)
+            raw_daily = d.get("daily")
+            if isinstance(raw_daily, dict):
+                clean_daily = {}
+                for dk, dv in raw_daily.items():
+                    if not isinstance(dk, str) or len(dk) != 10:
+                        continue
+                    if isinstance(dv, dict):
+                        clean_daily[dk] = {
+                            "up": int(dv.get("up") or 0),
+                            "down": int(dv.get("down") or 0),
+                            "ydkj_down": int(dv.get("ydkj_down") or 0),
+                        }
+                self._data["daily"] = clean_daily
+            self._trim_daily_locked()
         except Exception:
             pass
 
@@ -826,6 +886,7 @@ class MonthlyStats:
             self._data["today_up"] = 0
             self._data["today_down"] = 0
             self._data["today_ydkj_down"] = 0
+        self._trim_daily_locked()
 
     def add(self, direction: str, nbytes: int, force_save: bool = False):
         if nbytes <= 0:
@@ -834,20 +895,29 @@ class MonthlyStats:
         with self._lock:
             self._rollover_locked()
             if direction == "上传":
-                mkey, dkey, skey = "up", "today_up", "up"
+                mkey, dkey, skey, daily_key = "up", "today_up", "up", "up"
             elif direction == "爱家拉流":
-                mkey, dkey, skey = "ydkj_down", "today_ydkj_down", "ydkj_down"
+                mkey, dkey, skey, daily_key = "ydkj_down", "today_ydkj_down", "ydkj_down", "ydkj_down"
             else:
-                mkey, dkey, skey = "down", "today_down", "down"
+                mkey, dkey, skey, daily_key = "down", "today_down", "down", "down"
             self._data[mkey] = int(self._data.get(mkey, 0)) + nb
             self._data[dkey] = int(self._data.get(dkey, 0)) + nb
             self._session[skey] = int(self._session.get(skey, 0)) + nb
+            daily = self._data.setdefault("daily", {})
+            cur_d = str(self._data.get("day") or time.strftime("%Y-%m-%d"))
+            day_rec = daily.get(cur_d)
+            if not isinstance(day_rec, dict):
+                day_rec = {"up": 0, "down": 0, "ydkj_down": 0}
+                daily[cur_d] = day_rec
+            day_rec[daily_key] = int(self._data.get(dkey, 0))
+            self._trim_daily_locked()
             now = time.time()
             if force_save or now - self._last_save >= 5.0:
                 self._save_locked()
 
     def _save_locked(self):
         try:
+            self._trim_daily_locked()
             os.makedirs(os.path.dirname(self.path), exist_ok=True)
             tmp = self.path + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
@@ -869,6 +939,10 @@ class MonthlyStats:
             out["session_down"] = self._session["down"]
             out["session_ydkj_down"] = self._session["ydkj_down"]
             return out
+
+
+# 兼容任务与外部调用别名
+TransferStats = MonthlyStats
 
 
 class TransferBoard:
@@ -964,6 +1038,8 @@ class TransferBoard:
                 if note:
                     t["note"] = note
                 t["updated"] = time.time()
+                if state in ("done", "failed", "cancelled"):
+                    self._trim_locked()
 
     def set_done(self, tid: int, done: int, delta_bytes: int = 0):
         now = time.time()
@@ -1009,6 +1085,7 @@ class TransferBoard:
                     t["state"] = "failed"
                 t["error"] = str(error or "")[:240]
             t["updated"] = time.time()
+            self._trim_locked()
         self.stats.flush()
 
     def request_pause(self, tid: int) -> bool:
@@ -1063,6 +1140,7 @@ class TransferBoard:
             if t["state"] in ("queued", "paused", "failed"):
                 t["state"] = "cancelled"
             t["updated"] = time.time()
+            self._trim_locked()
             return True
 
     def is_paused(self, tid: int) -> bool:
@@ -1182,10 +1260,22 @@ class TransferBoard:
                         "state": t["state"],
                         "note": t["note"],
                         "error": t["error"],
+                        "journal_key": t.get("journal_key") or "",
                         "created": t["created"],
+                        "updated": t.get("updated") or t["created"],
                     }
                 )
-        rows.sort(key=lambda r: (0 if r["state"] in ("active", "queued", "paused") else 1, -r["id"]))
+        def _sort_key(r: dict):
+            st = r["state"]
+            if st == "active":
+                return (0, r["id"])
+            if st == "failed":
+                return (1, -r["id"])
+            if st in ("queued", "paused"):
+                return (2, r["id"])
+            return (3, -r["id"])
+
+        rows.sort(key=_sort_key)
         return rows
 
 
@@ -1232,6 +1322,7 @@ class DirectTransferEngine:
         self._jobs_lock = threading.RLock()
         self._active_jkeys: set[str] = set()
         self._running_jkeys: set[str] = set()
+        self._purged_tids: set[int] = set()
         self._rate_limiter = _UploadRateLimiter(0.0)
         self.upload_limit_mbs = 0.0
         self.backup_upload_gate: Optional[Callable[[], tuple[bool, str]]] = None
@@ -2679,6 +2770,139 @@ class DirectTransferEngine:
                 self.dl_journal.finish(task_row["journal_key"])
         return ok
 
+    def purge_scope(self, scope: str = "backup", delete_backup_cache: bool = True) -> dict:
+        """用户显式确认后的「清空待传队列」：中止并清空指定分类的全部非已完成任务；
+        监控分类同时安全删除 pending_uploads/failed_uploads 内对应本地缓存并清账本；手动分类绝不删用户原文件。
+        """
+        scope = str(scope or "backup")
+        rows = self.board.snapshot(scope=scope)
+        target_tids: set[int] = set()
+        target_jkeys: set[str] = set()
+        target_paths: list[str] = []
+        for r in rows:
+            if r.get("state") == "done":
+                continue
+            tid = int(r["id"])
+            target_tids.add(tid)
+            if r.get("journal_key"):
+                target_jkeys.add(str(r["journal_key"]))
+            if r.get("local_path"):
+                target_paths.append(str(r["local_path"]))
+
+        # 同时把账本里同 scope 的 pending 条目一并纳入（含当前未在 board 前几百行的任务）
+        if scope == "backup":
+            for jt in self.journal.pending_tasks(scope="backup"):
+                jk = str(jt.get("key") or "")
+                if jk:
+                    target_jkeys.add(jk)
+                lp = str(jt.get("local_path") or "")
+                if lp:
+                    target_paths.append(lp)
+
+        with self._jobs_lock:
+            self._purged_tids.update(target_tids)
+            for tid in target_tids:
+                job = self._paused_jobs.pop(tid, None) or self._failed_jobs.pop(tid, None)
+                self._failed_jobs.pop(tid, None)
+                if job:
+                    if job.get("jkey"):
+                        target_jkeys.add(str(job["jkey"]))
+                    if job.get("local_path"):
+                        target_paths.append(str(job["local_path"]))
+            kept_retry = []
+            for ts_r, rj in self._retry_backup_jobs:
+                if rj.get("scope") == scope or rj.get("tid") in target_tids:
+                    if rj.get("jkey"):
+                        target_jkeys.add(str(rj["jkey"]))
+                    if rj.get("local_path"):
+                        target_paths.append(str(rj["local_path"]))
+                else:
+                    kept_retry.append((ts_r, rj))
+            self._retry_backup_jobs = kept_retry
+            kept_sched = deque()
+            while self._scheduled_backup_jobs:
+                sj = self._scheduled_backup_jobs.popleft()
+                if sj.get("scope") == scope or sj.get("tid") in target_tids:
+                    if sj.get("jkey"):
+                        target_jkeys.add(str(sj["jkey"]))
+                    if sj.get("local_path"):
+                        target_paths.append(str(sj["local_path"]))
+                else:
+                    kept_sched.append(sj)
+            self._scheduled_backup_jobs = kept_sched
+            for jk in target_jkeys:
+                self._active_jkeys.discard(jk)
+
+        # 排空队列中匹配的 job
+        with self._q.mutex:
+            kept_q = deque()
+            removed_q = 0
+            while self._q.queue:
+                item = self._q.queue.popleft()
+                if isinstance(item, dict) and (item.get("scope") == scope or item.get("tid") in target_tids):
+                    removed_q += 1
+                    if item.get("jkey"):
+                        target_jkeys.add(str(item["jkey"]))
+                    if item.get("local_path"):
+                        target_paths.append(str(item["local_path"]))
+                else:
+                    kept_q.append(item)
+            self._q.queue = kept_q
+            self._q.unfinished_tasks = max(0, self._q.unfinished_tasks - removed_q)
+
+        for tid in target_tids:
+            self.board.request_cancel(tid)
+        for jk in target_jkeys:
+            try:
+                self.journal.finish(jk)
+            except Exception:
+                pass
+            try:
+                self.dl_journal.finish(jk)
+            except Exception:
+                pass
+
+        deleted_files = 0
+        freed_bytes = 0
+        if scope == "backup" and delete_backup_cache:
+            allowed_roots = [os.path.abspath(self.staging_dir), os.path.abspath(self.failed_dir)]
+            seen_paths: set[str] = set()
+            for raw_p in target_paths:
+                if not raw_p:
+                    continue
+                ap = os.path.abspath(raw_p)
+                if ap in seen_paths:
+                    continue
+                seen_paths.add(ap)
+                if not any(ap == r or ap.startswith(r + os.sep) for r in allowed_roots):
+                    continue
+                if os.path.isfile(ap):
+                    try:
+                        sz = os.path.getsize(ap)
+                        os.remove(ap)
+                        deleted_files += 1
+                        freed_bytes += sz
+                    except OSError:
+                        pass
+
+        self.board.clear_done(scope)
+        with self._jobs_lock:
+            if len(self._purged_tids) > 2000:
+                self._purged_tids.clear()
+        log.info(
+            "[直传] 已清空 %s 待传队列: 取消 %d 条任务, 清除账本 %d 条%s",
+            scope,
+            len(target_tids),
+            len(target_jkeys),
+            f", 清理本地缓存 {deleted_files} 个 ({freed_bytes / 1048576.0:.1f} MB)" if deleted_files else "",
+        )
+        return {
+            "cancelled": len(target_tids),
+            "journal_cleared": len(target_jkeys),
+            "deleted_files": deleted_files,
+            "freed_bytes": freed_bytes,
+        }
+
     def pause_all(self, scope: Optional[str] = None) -> int:
         n = 0
         for row in self.board.snapshot(scope=scope):
@@ -2727,6 +2951,16 @@ class DirectTransferEngine:
         with self._jobs_lock:
             if not self._retry_backup_jobs:
                 return
+            if len(self._retry_backup_jobs) > RETRY_QUEUE_MAX:
+                self._retry_backup_jobs.sort(key=lambda x: x[0])
+                self._retry_backup_jobs = self._retry_backup_jobs[-RETRY_QUEUE_MAX:]
+            if len(self._failed_jobs) > RETRY_QUEUE_MAX:
+                keep_tids = {rj.get("tid") for _ts, rj in self._retry_backup_jobs}
+                for k_tid in list(self._failed_jobs.keys()):
+                    if len(self._failed_jobs) <= RETRY_QUEUE_MAX:
+                        break
+                    if k_tid not in keep_tids:
+                        self._failed_jobs.pop(k_tid, None)
             keep = []
             for ts_r, rj in self._retry_backup_jobs:
                 if now >= ts_r:
@@ -2787,8 +3021,10 @@ class DirectTransferEngine:
             tid = job["tid"]
             jkey = job.get("jkey") or ""
             if self.board.is_cancelled(tid):
-                if job["kind"] == "upload" and job.get("scope") == "backup":
-                    # 监控备份取消一律转为暂停并保留本地缓存与账本
+                with self._jobs_lock:
+                    was_purged = tid in self._purged_tids
+                if job["kind"] == "upload" and job.get("scope") == "backup" and not was_purged:
+                    # 监控备份单条取消一律转为暂停并保留本地缓存与账本（显式清空队列除外）
                     with self._jobs_lock:
                         self._paused_jobs[tid] = job
                     self.board.request_pause_preserve(tid)
@@ -2888,7 +3124,14 @@ class DirectTransferEngine:
                     delay = min(300.0, delay)
                     with self._jobs_lock:
                         self._failed_jobs[tid] = job
+                        # 同一 tid 去重并保持有界：绝不因长期失败无限堆积重试对象
+                        self._retry_backup_jobs = [
+                            (ts_r, rj) for ts_r, rj in self._retry_backup_jobs if rj.get("tid") != tid
+                        ]
                         self._retry_backup_jobs.append((time.time() + delay, job))
+                        if len(self._retry_backup_jobs) > RETRY_QUEUE_MAX:
+                            self._retry_backup_jobs.sort(key=lambda x: x[0])
+                            self._retry_backup_jobs = self._retry_backup_jobs[-RETRY_QUEUE_MAX:]
                     self.board.set_state(tid, "failed", note=f"{int(delay)}s后自动补传(第{n}次): {str(exc)[:80]}")
                     cb_fail = self.on_backup_upload_failed
                     if callable(cb_fail):

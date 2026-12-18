@@ -90,7 +90,7 @@ except ImportError:
     qrcode = None
 
 APP_NAME = "移动爱家监控备份助手"
-APP_VERSION = "1.0.6"
+APP_VERSION = "1.0.7"
 GITHUB_REPO_URL = "https://github.com/wasaijichi/CMCC-yidongaijiabeifen-auto"
 GITHUB_AUTHOR = "Wasaijichi"
 AVAILABLE_DRIVES = [chr(c) for c in range(ord("M"), ord("Z") + 1)]
@@ -108,12 +108,16 @@ class _QueueLogHandler(logging.Handler):
     def emit(self, record):
         try:
             msg = self.format(record)
-            if _UI_LOG_QUEUE.full():
+            # 队列满时安全丢弃最旧一条且绝不阻塞工作线程
+            while _UI_LOG_QUEUE.full():
                 try:
                     _UI_LOG_QUEUE.get_nowait()
                 except queue.Empty:
-                    pass
-            _UI_LOG_QUEUE.put_nowait(msg)
+                    break
+            try:
+                _UI_LOG_QUEUE.put_nowait(msg)
+            except queue.Full:
+                pass
         except Exception:
             pass
 
@@ -783,7 +787,12 @@ def _btn(text: str, variant: str = "", slot=None, icon_name: str = "") -> QPushB
     return b
 
 
-def _style_table(tbl: QTableWidget, headers: list[str], stretch_cols: tuple[int, ...] = (0,)):
+def _style_table(
+    tbl: QTableWidget,
+    headers: list[str],
+    stretch_cols: tuple[int, ...] = (0,),
+    center_cols: tuple[int, ...] = (),
+):
     tbl.setColumnCount(len(headers))
     tbl.setHorizontalHeaderLabels(headers)
     tbl.verticalHeader().setVisible(False)
@@ -794,8 +803,13 @@ def _style_table(tbl: QTableWidget, headers: list[str], stretch_cols: tuple[int,
     tbl.setFocusPolicy(Qt.NoFocus)
     hh = tbl.horizontalHeader()
     hh.setHighlightSections(False)
+    hh.setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
     for i in range(len(headers)):
         hh.setSectionResizeMode(i, QHeaderView.Stretch if i in stretch_cols else QHeaderView.ResizeToContents)
+    for i in center_cols:
+        it = tbl.horizontalHeaderItem(i)
+        if it is not None:
+            it.setTextAlignment(Qt.AlignCenter)
 
 
 class _UiBridge(QObject):
@@ -1679,6 +1693,7 @@ class SmartRecommendDialog(QDialog):
             self.tbl_est,
             ["摄像头名称", "录像段数", "总时长", "实测/估码率", "全天预计占用", "尚未备份", "备注"],
             stretch_cols=(0, 6),
+            center_cols=(1, 2, 3, 4, 5),
         )
         self.tbl_est.horizontalHeaderItem(1).setToolTip(
             "云端原始连续录制分段数：摄像头重连、跨天切段等会让一天分成 2~4 段，总时长仍完整，备份时会自动无缝切分为 30 分钟 MP4。"
@@ -1760,7 +1775,10 @@ class SmartRecommendDialog(QDialog):
                 str(r.get("source") or ""),
             ]
             for c, v in enumerate(vals):
-                self.tbl_est.setItem(i, c, QTableWidgetItem(v))
+                it = QTableWidgetItem(v)
+                if c in (1, 2, 3, 4, 5):
+                    it.setTextAlignment(Qt.AlignCenter)
+                self.tbl_est.setItem(i, c, it)
         self.lbl_est_total.setText(
             f"逐台实测 {self._probed_count}/{self._detected_cams} 台 · 合计约 {self._total_gb_day:.1f} GB/天"
             "（可点击上方「实测预测单日空间」按日期查询精确录像时长与占用）"
@@ -1998,7 +2016,10 @@ class SmartRecommendDialog(QDialog):
                             remark,
                         ]
                     for c, v in enumerate(vals):
-                        self.tbl_est.setItem(i, c, QTableWidgetItem(v))
+                        it = QTableWidgetItem(v)
+                        if c in (1, 2, 3, 4, 5):
+                            it.setTextAlignment(Qt.AlignCenter)
+                        self.tbl_est.setItem(i, c, it)
                 tot = res["total"]
                 self.lbl_est_total.setText(
                     f"{res['date']} 合计：{tot['devices']} 台云存摄像头 · 总时长 {tot['duration'] / 3600.0:.1f} 小时 · "
@@ -2186,6 +2207,7 @@ TIMELINE_COLORS = {
     "recovered": "#00A8E8",
     "pending": "#007AFF",
     "fail": "#FF3B30",
+    "expired": "#C7C7CC",
     "empty": "#E5E5EA",
 }
 TIMELINE_LABELS = {
@@ -2193,6 +2215,7 @@ TIMELINE_LABELS = {
     "recovered": "补传成功",
     "pending": "上传中/待传",
     "fail": "失败",
+    "expired": "已过期（超爱家云存保留期）",
     "empty": "未到时段/无记录",
 }
 
@@ -3006,7 +3029,9 @@ class MainWindow(QMainWindow):
         clay.addLayout(nav)
 
         self.tbl_files = QTableWidget()
-        _style_table(self.tbl_files, ["名称", "类型", "大小", "修改时间"], stretch_cols=(0,))
+        _style_table(self.tbl_files, ["名称", "类型", "大小", "修改时间"], stretch_cols=(0,), center_cols=(1,))
+        if self.tbl_files.horizontalHeaderItem(2) is not None:
+            self.tbl_files.horizontalHeaderItem(2).setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
         self.tbl_files.setSelectionMode(QTableWidget.ExtendedSelection)
         self.tbl_files.cellDoubleClicked.connect(self._on_file_double_click)
         clay.addWidget(self.tbl_files, 1)
@@ -3093,7 +3118,9 @@ class MainWindow(QMainWindow):
             sz = "-" if is_dir else fmt_bytes(int(it.get("size") or 0))
             upd = fmt_ts_str(it.get("updatedAt") or it.get("updateTime") or it.get("createdAt"))
             self.tbl_files.setItem(r, 0, it0)
-            self.tbl_files.setItem(r, 1, QTableWidgetItem(tp))
+            it_tp = QTableWidgetItem(tp)
+            it_tp.setTextAlignment(Qt.AlignCenter)
+            self.tbl_files.setItem(r, 1, it_tp)
             it_sz = QTableWidgetItem(sz)
             it_sz.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
             self.tbl_files.setItem(r, 2, it_sz)
@@ -3348,6 +3375,7 @@ class MainWindow(QMainWindow):
         tools_menu = QMenu(btn_tools)
         tools_menu.addAction("重传失败片段", self._bk_requeue_missing)
         tools_menu.addAction("复查云端文件完整性", self._bk_verify_cloud)
+        tools_menu.addAction("清理并重拉云盘碎片小片 (<10分钟)", self._bk_cleanup_short_fragments)
         tools_menu.addSeparator()
         tools_menu.addAction("立即续传本地缓存", self._manual_recover_cache)
         tools_menu.addAction("打开本地缓存目录", lambda: os.startfile(self.transfer.staging_dir))
@@ -3402,7 +3430,7 @@ class MainWindow(QMainWindow):
         qtop.addWidget(_btn("清空待拉流队列", "", self._bk_clear_queue))
         lq.addLayout(qtop)
         self.tbl_bk_q = QTableWidget()
-        _style_table(self.tbl_bk_q, ["摄像头", "录像时段", "当前阶段", "进度"], stretch_cols=(0, 1))
+        _style_table(self.tbl_bk_q, ["摄像头", "录像时段", "当前阶段", "进度"], stretch_cols=(0, 1), center_cols=(2, 3))
         lq.addWidget(self.tbl_bk_q)
         tabs.addTab(w_q, "拉流队列")
 
@@ -3416,7 +3444,7 @@ class MainWindow(QMainWindow):
         ltop.addStretch()
         ll.addLayout(ltop)
         self.tbl_bk_log = QTableWidget()
-        _style_table(self.tbl_bk_log, ["时间", "摄像头", "录像时段", "大小", "状态", "云端路径 / 说明"], stretch_cols=(5,))
+        _style_table(self.tbl_bk_log, ["时间", "摄像头", "录像时段", "大小", "状态", "云端路径 / 说明"], stretch_cols=(5,), center_cols=(3, 4))
         ll.addWidget(self.tbl_bk_log)
         tabs.addTab(w_l, "归档记录")
 
@@ -3429,7 +3457,7 @@ class MainWindow(QMainWindow):
         dtop.addStretch()
         ld.addLayout(dtop)
         self.tbl_cams = QTableWidget()
-        _style_table(self.tbl_cams, ["摄像头名称", "MAC / 设备ID", "所属爱家账号", "云存储状态", "在线状态"], stretch_cols=(0, 1))
+        _style_table(self.tbl_cams, ["摄像头名称", "MAC / 设备ID", "所属爱家账号", "云存储状态", "在线状态"], stretch_cols=(0, 1), center_cols=(3, 4))
         ld.addWidget(self.tbl_cams)
         tabs.addTab(w_d, "摄像头列表")
 
@@ -3558,12 +3586,86 @@ class MainWindow(QMainWindow):
             r = self.backup.verify_cloud(force=True)
             self.bridge.call(
                 lambda: QMessageBox.information(
-                    self, "云端复查完成", f"云端确认存在：{r.get('ok', 0)} 片\n云端缺失：{r.get('missing', 0)} 片"
+                    self,
+                    "云端复查完成",
+                    f"云端确认存在：{r.get('ok', 0)} 片\n"
+                    f"云端缺失：{r.get('missing', 0)} 片\n"
+                    f"云盘反向补录：{r.get('reconciled', 0)} 片\n"
+                    f"自动消除旧失败：{r.get('cleared_fails', 0)} 条",
                 )
             )
             self.bridge.call(self._refresh_backup_ui)
 
         threading.Thread(target=_work, daemon=True).start()
+
+    def _bk_cleanup_short_fragments(self):
+        preview = self.backup.cleanup_short_fragments_and_repull(max_minutes=10, dry_run=True)
+        cnt = int(preview.get("count") or 0)
+        if cnt <= 0:
+            QMessageBox.information(
+                self,
+                "清理云盘碎片小片",
+                "未发现可安全重拉的短碎片小片（<10 分钟且距云存过期 ≥2 小时）。",
+            )
+            return
+        days_txt = "、".join(preview.get("days") or []) or "近期"
+        sz_txt = fmt_bytes(int(preview.get("bytes") or 0))
+        reply = QMessageBox.question(
+            self,
+            "确认清理并重拉云盘碎片小片",
+            f"共发现 {cnt} 个短碎片小片（<10 分钟，共 {sz_txt}，涉及日期：{days_txt}）。\n\n"
+            "执行后将：\n"
+            "1. 仅处理仍在爱家云存有效期内（距过期 ≥2 小时）的小片，临期/已过期绝不动；\n"
+            "2. 将对应小片安全移入移动云盘回收站（可还原，绝不永久删）；\n"
+            "3. 自动触发扫描补漏，按完整 30 分钟切片重新拉取上传。\n\n"
+            "是否立即执行？",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if reply != QMessageBox.Yes:
+            return
+
+        def _work():
+            r = self.backup.cleanup_short_fragments_and_repull(max_minutes=10, dry_run=False)
+
+            def _done():
+                if r.get("ok"):
+                    QMessageBox.information(
+                        self,
+                        "碎片清理并重拉完成",
+                        f"已移入云盘回收站：{r.get('trashed', 0)} 个文件\n"
+                        f"已从账本移除：{r.get('removed', 0)} 片\n"
+                        f"已重新入队完整切片：{r.get('requeued', 0)} 片",
+                    )
+                else:
+                    QMessageBox.warning(self, "清理失败", str(r.get("msg") or "未知错误"))
+                self._refresh_backup_ui()
+
+            self.bridge.call(_done)
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _xfer_purge_scope(self, scope: str):
+        is_bk = scope == "backup"
+        title = "确认清空监控待传队列" if is_bk else "确认清空手动传输队列"
+        body = (
+            "确定要取消并清空全部「监控自动备份直传」待传任务吗？\n\n"
+            "• 将中止当前直传中的监控切片，清空排队/暂停/失败任务与断点账本；\n"
+            "• 同时清理 pending_uploads / failed_uploads 内对应的本地未传缓存文件；\n"
+            "• 不影响已上传到移动云盘的录像，后续可在「监控备份」页点「扫描补漏 / 查漏补缺」重新拉取。"
+            if is_bk
+            else "确定要取消并清空全部手动上传/下载待传任务吗？（不会删除你电脑上的原始文件）"
+        )
+        reply = QMessageBox.question(self, title, body, QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if reply != QMessageBox.Yes:
+            return
+        r = self.transfer.purge_scope(scope=scope, delete_backup_cache=is_bk)
+        self._refresh_transfers_ui()
+        self._refresh_backup_ui()
+        msg = f"已取消 {r.get('cancelled', 0)} 条任务，清除断点账本 {r.get('journal_cleared', 0)} 条"
+        if r.get("deleted_files"):
+            msg += f"，清理本地缓存 {r['deleted_files']} 个（释放 {fmt_bytes(r.get('freed_bytes', 0))}）"
+        QMessageBox.information(self, "已清空队列", msg)
 
     def _bk_speedtest(self):
         QMessageBox.information(self, "直传测速", "正在后台测试下载与移动云盘直传上行带宽（约 15-30 秒），测完弹窗展示结果。")
@@ -3686,6 +3788,8 @@ class MainWindow(QMainWindow):
             ]
             for c, v in enumerate(vals):
                 it = QTableWidgetItem(v)
+                if c in (3, 4):
+                    it.setTextAlignment(Qt.AlignCenter)
                 if c == 4:
                     it.setForeground(QColor(st_color))
                 self.tbl_bk_log.setItem(i, c, it)
@@ -3711,6 +3815,8 @@ class MainWindow(QMainWindow):
                     acc = d.get("_ydkj_account") or self.yk.phone or "-"
                     for c, v in enumerate((d.get("mac_name") or d.get("mac_id"), d.get("mac_id"), acc, cs, ol)):
                         it = QTableWidgetItem(str(v or ""))
+                        if c in (3, 4):
+                            it.setTextAlignment(Qt.AlignCenter)
                         if c == 3:
                             it.setForeground(QColor("#248A3D" if has_cloud else "#6E6E73"))
                         self.tbl_cams.setItem(i, c, it)
@@ -3833,7 +3939,9 @@ class MainWindow(QMainWindow):
         for i, r in enumerate(qrows):
             self.tbl_bk_q.setItem(i, 0, QTableWidgetItem(r["name"]))
             self.tbl_bk_q.setItem(i, 1, QTableWidgetItem(r["slice"]))
-            self.tbl_bk_q.setItem(i, 2, QTableWidgetItem(r["phase"]))
+            it_phase = QTableWidgetItem(r["phase"])
+            it_phase.setTextAlignment(Qt.AlignCenter)
+            self.tbl_bk_q.setItem(i, 2, it_phase)
             pb = QProgressBar()
             pb.setRange(0, 100)
             pb.setValue(int(r["pct"]))
@@ -3886,6 +3994,7 @@ class MainWindow(QMainWindow):
             tb.addWidget(_btn("全部暂停", "", lambda _=False, s=scope: self.transfer.pause_all(s), "pause"))
             tb.addWidget(_btn("全部继续", "soft", lambda _=False, s=scope: self.transfer.resume_all(s), "play"))
             tb.addWidget(_btn("清除已完成", "", lambda _=False, s=scope: self.board.clear_done(s), "trash"))
+            tb.addWidget(_btn("清空待传队列", "danger", lambda _=False, s=scope: self._xfer_purge_scope(s), "close"))
             tb.addStretch()
             hint = QLabel("双击可暂停或继续，右键可取消")
             hint.setStyleSheet("color:#6E6E73; font-size:11px;")
@@ -3893,7 +4002,7 @@ class MainWindow(QMainWindow):
             wl.addLayout(tb)
 
             tbl = QTableWidget()
-            _style_table(tbl, ["类型", "文件名", "大小", "进度", "速度", "剩余", "状态", "说明 / 云端路径"], stretch_cols=(1, 7))
+            _style_table(tbl, ["类型", "文件名", "大小", "进度", "速度", "剩余", "状态", "说明 / 云端路径"], stretch_cols=(1, 7), center_cols=(0, 2, 3, 4, 5, 6))
             tbl.setContextMenuPolicy(Qt.CustomContextMenu)
             tbl.cellDoubleClicked.connect(lambda r, _c, t=tbl: self._xfer_toggle_row(t, r))
             tbl.customContextMenuRequested.connect(lambda pos, t=tbl: self._xfer_context_menu(t, pos))
@@ -4018,16 +4127,25 @@ class MainWindow(QMainWindow):
             "failed": "失败(已留断点)",
             "cancelled": "已取消",
         }
+        xfer_trunc_notes = []
         for scope, tbl in self._xfer_tables.items():
-            rows = self.board.snapshot(scope=scope)[:150]
+            all_rows = self.board.snapshot(scope=scope)
+            max_show = 300
+            rows = all_rows[:max_show]
+            if len(all_rows) > max_show:
+                tag = "监控队列" if scope == "backup" else "手动队列"
+                xfer_trunc_notes.append(f"{tag}展示前 {max_show}/{len(all_rows)} 条，直传中已置顶")
             tbl.setRowCount(len(rows))
             for i, r in enumerate(rows):
                 it0 = QTableWidgetItem("上传" if r["direction"] == "上传" else "下载")
                 it0.setData(Qt.UserRole, r["id"])
+                it0.setTextAlignment(Qt.AlignCenter)
                 sz = f"{fmt_bytes(r['done'])} / {fmt_bytes(r['total'])}" if r["total"] else fmt_bytes(r["done"])
                 tbl.setItem(i, 0, it0)
                 tbl.setItem(i, 1, QTableWidgetItem(r["name"]))
-                tbl.setItem(i, 2, QTableWidgetItem(sz))
+                it_sz = QTableWidgetItem(sz)
+                it_sz.setTextAlignment(Qt.AlignCenter)
+                tbl.setItem(i, 2, it_sz)
 
                 # 现代内嵌圆角进度条
                 pb = QProgressBar()
@@ -4048,9 +4166,14 @@ class MainWindow(QMainWindow):
                 wl.addWidget(lp)
                 tbl.setCellWidget(i, 3, wrap)
 
-                tbl.setItem(i, 4, QTableWidgetItem(fmt_speed(r["speed"]) if r["state"] == "active" else "-"))
-                tbl.setItem(i, 5, QTableWidgetItem(fmt_eta(r["eta"]) if r["state"] == "active" else "-"))
+                it_spd = QTableWidgetItem(fmt_speed(r["speed"]) if r["state"] == "active" else "-")
+                it_spd.setTextAlignment(Qt.AlignCenter)
+                tbl.setItem(i, 4, it_spd)
+                it_eta = QTableWidgetItem(fmt_eta(r["eta"]) if r["state"] == "active" else "-")
+                it_eta.setTextAlignment(Qt.AlignCenter)
+                tbl.setItem(i, 5, it_eta)
                 it_st = QTableWidgetItem(st_label.get(r["state"], r["state"]))
+                it_st.setTextAlignment(Qt.AlignCenter)
                 if r["state"] == "done":
                     it_st.setForeground(QColor("#248A3D"))
                 elif r["state"] == "failed":
@@ -4061,6 +4184,10 @@ class MainWindow(QMainWindow):
                     it_st.setForeground(QColor("#007AFF"))
                 tbl.setItem(i, 6, it_st)
                 tbl.setItem(i, 7, QTableWidgetItem(r["error"] or r["note"] or r["cloud_path"]))
+        if xfer_trunc_notes:
+            self.lbl_xfer_cache.setText(
+                f"断点续传账本：待传 {cinfo['count']} 个（监控 {cinfo['backup_count']} / 手动 {cinfo['normal_count']} · 占 {fmt_bytes(staged_b)} / {cap_gb} GB · {'；'.join(xfer_trunc_notes)}）"
+            )
 
     # ---------- 页面 2：上传记录与日报中心 ----------
 
@@ -4161,6 +4288,7 @@ class MainWindow(QMainWindow):
             self.tbl_ur_cameras,
             ["摄像头", "应传", "正常", "补传", "待传", "失败", "完成率", "24h覆盖轴", "操作"],
             stretch_cols=(0, 7),
+            center_cols=(1, 2, 3, 4, 5, 6, 8),
         )
         self.tbl_ur_cameras.horizontalHeader().setSectionResizeMode(8, QHeaderView.Fixed)
         self.tbl_ur_cameras.setColumnWidth(8, 120)
@@ -4226,6 +4354,7 @@ class MainWindow(QMainWindow):
             self.tbl_ur_records,
             ["时间", "摄像头", "录像时段", "来源", "状态", "大小", "钉钉", "操作"],
             stretch_cols=(1, 2),
+            center_cols=(3, 4, 5, 6, 7),
         )
         self.tbl_ur_records.horizontalHeader().setSectionResizeMode(7, QHeaderView.Fixed)
         self.tbl_ur_records.setColumnWidth(7, 156)
@@ -4265,6 +4394,8 @@ class MainWindow(QMainWindow):
             fb_row.addWidget(b)
         self.ur_fail_btns["全部"].setChecked(True)
         fb_row.addStretch()
+        self.btn_ur_clear_expired = _btn("清理已过期记录", "soft", self._ur_clear_expired, "trash")
+        fb_row.addWidget(self.btn_ur_clear_expired)
         self.btn_ur_push_fail_dingtalk = _btn("推送失败清单到钉钉", "soft", self._ur_push_failures_dingtalk, "upload")
         fb_row.addWidget(self.btn_ur_push_fail_dingtalk)
         lv3.addLayout(fb_row)
@@ -4273,6 +4404,7 @@ class MainWindow(QMainWindow):
             self.tbl_ur_failed,
             ["时间", "摄像头", "录像时段", "故障类型", "失败原因", "本地路径", "钉钉", "操作"],
             stretch_cols=(1, 4, 5),
+            center_cols=(3, 6, 7),
         )
         self.tbl_ur_failed.horizontalHeader().setSectionResizeMode(7, QHeaderView.Fixed)
         self.tbl_ur_failed.setColumnWidth(7, 120)
@@ -4309,6 +4441,7 @@ class MainWindow(QMainWindow):
             self.tbl_ur_dt_history,
             ["时间", "分类", "标题", "状态", "说明", "操作"],
             stretch_cols=(2, 4),
+            center_cols=(1, 3, 5),
         )
         self.tbl_ur_dt_history.horizontalHeader().setSectionResizeMode(5, QHeaderView.Fixed)
         self.tbl_ur_dt_history.setColumnWidth(5, 120)
@@ -4394,7 +4527,10 @@ class MainWindow(QMainWindow):
         self.lbl_ur_kpi_ok.setText(str(int(k.get("ok") or 0)))
         self.lbl_ur_kpi_recovered.setText(str(int(k.get("recovered") or 0)))
         self.lbl_ur_kpi_pending.setText(str(int(k.get("pending") or 0)))
-        self.lbl_ur_kpi_fail.setText(str(int(k.get("total_fail") or 0)))
+        self.lbl_ur_kpi_fail.setText(str(int(k.get("failed", k.get("total_fail", 0)) or 0)))
+        self.lbl_ur_kpi_fail.setToolTip(
+            f"未解决失败仅计可补救的拉流/上传失败；另有已过期 {int(k.get('expired') or 0)} 条（不计入红色待补）"
+        )
         try:
             enabled = bool(self.notifier.get_config().get("enabled"))
             self.btn_ur_dingtalk.setText("钉钉推送设置 · 已开启" if enabled else "钉钉推送设置")
@@ -4432,6 +4568,8 @@ class MainWindow(QMainWindow):
             ]
             for col, v in enumerate(vals):
                 it = QTableWidgetItem(v)
+                if col in (1, 2, 3, 4, 5, 6):
+                    it.setTextAlignment(Qt.AlignCenter)
                 if col == 5 and int(c.get("fail") or 0) > 0:
                     it.setForeground(QColor("#FF3B30"))
                 elif col == 4 and int(c.get("pending") or 0) > 0:
@@ -4532,6 +4670,7 @@ class MainWindow(QMainWindow):
             "缓存待传": ("pending",),
             "拉流失败": ("pull_fail",),
             "上传失败": ("up_fail",),
+            "已过期": ("expired",),
         }
         st_target = st_map.get(getattr(self, "_ur_status_filter", "全部"))
         if st_target:
@@ -4560,6 +4699,7 @@ class MainWindow(QMainWindow):
             "pending": "缓存待传",
             "pull_fail": "拉流失败",
             "up_fail": "上传失败",
+            "expired": "已过期",
         }.get(status, status or "-")
 
     def _ur_render_record_table(self, records: list[dict]):
@@ -4581,6 +4721,8 @@ class MainWindow(QMainWindow):
             ]
             for c, v in enumerate(vals):
                 it = QTableWidgetItem(v)
+                if c in (3, 4, 5, 6):
+                    it.setTextAlignment(Qt.AlignCenter)
                 if c == 4:
                     if st == "ok":
                         it.setForeground(QColor("#248A3D"))
@@ -4588,6 +4730,8 @@ class MainWindow(QMainWindow):
                         it.setForeground(QColor("#00A8E8"))
                     elif st == "pending":
                         it.setForeground(QColor("#007AFF"))
+                    elif st == "expired":
+                        it.setForeground(QColor("#86868B"))
                     else:
                         it.setForeground(QColor("#FF3B30"))
                 tbl.setItem(i, c, it)
@@ -4595,11 +4739,11 @@ class MainWindow(QMainWindow):
             ol = QHBoxLayout(op)
             ol.setContentsMargins(4, 4, 4, 4)
             ol.setSpacing(4)
-            for _b in (
-                _btn("查看", "", lambda _f=False, rec=dict(r): self._ur_view_record(rec)),
-                _btn("重传", "warn", lambda _f=False, rec=dict(r): self._ur_retry_slice(rec)),
-                _btn("进度", "", lambda _f=False, rec=dict(r): self._ur_show_progress(rec)),
-            ):
+            rec_btns = [_btn("查看", "", lambda _f=False, rec=dict(r): self._ur_view_record(rec))]
+            if st != "expired":
+                rec_btns.append(_btn("重传", "warn", lambda _f=False, rec=dict(r): self._ur_retry_slice(rec)))
+            rec_btns.append(_btn("进度", "", lambda _f=False, rec=dict(r): self._ur_show_progress(rec)))
+            for _b in rec_btns:
                 _b.setFixedHeight(26)
                 _b.setStyleSheet("padding:2px 6px; font-size:11px;")
                 ol.addWidget(_b)
@@ -4626,6 +4770,8 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "上传进度", f"{rec.get('name')} {rec.get('slice')}：{self._ur_status_text(st)}")
 
     def _ur_retry_slice(self, rec: dict):
+        if str(rec.get("status") or "") == "expired":
+            return
         try:
             ok = self.backup.retry_single_slice(str(rec.get("mac") or ""), int(rec.get("start") or 0), int(rec.get("end") or 0))
         except Exception as exc:
@@ -4702,6 +4848,8 @@ class MainWindow(QMainWindow):
             ]
             for c, v in enumerate(vals):
                 it = QTableWidgetItem(v)
+                if c in (3, 6):
+                    it.setTextAlignment(Qt.AlignCenter)
                 if c == 3:
                     it.setForeground(QColor("#FF3B30"))
                 tbl.setItem(i, c, it)
@@ -4736,6 +4884,19 @@ class MainWindow(QMainWindow):
             subprocess.Popen(["explorer", "/select,", os.path.normpath(path)])
         except Exception as exc:
             QMessageBox.information(self, "定位", f"{path}\n{exc}")
+
+    def _ur_clear_expired(self):
+        try:
+            res = self.backup.clear_expired_fail_records() or {}
+        except Exception as exc:
+            QMessageBox.warning(self, "清理失败", str(exc))
+            return
+        n = int(res.get("removed", res.get("cleared", res.get("state_removed", 0))) or 0)
+        try:
+            self._refresh_upload_records_ui(force=True)
+        except Exception:
+            pass
+        QMessageBox.information(self, "清理完成", f"已清理 {n} 条超期拉流失败记录")
 
     def _ur_retry_all_failed(self):
         try:
@@ -4811,6 +4972,8 @@ class MainWindow(QMainWindow):
             ]
             for c, v in enumerate(vals):
                 it = QTableWidgetItem(v)
+                if c in (1, 3):
+                    it.setTextAlignment(Qt.AlignCenter)
                 if c == 3:
                     it.setForeground(QColor("#248A3D" if r.get("ok") else "#FF3B30"))
                 tbl.setItem(i, c, it)
@@ -5066,7 +5229,7 @@ class MainWindow(QMainWindow):
         clay.addLayout(bar)
 
         self.tbl_accs = QTableWidget()
-        _style_table(self.tbl_accs, ["移动云盘账号", "Token 剩余有效期", "通道状态"], stretch_cols=(2,))
+        _style_table(self.tbl_accs, ["移动云盘账号", "Token 剩余有效期", "通道状态"], stretch_cols=(2,), center_cols=(1,))
         self.tbl_accs.setFixedHeight(112)
         clay.addWidget(self.tbl_accs)
 
@@ -5084,7 +5247,7 @@ class MainWindow(QMainWindow):
         clay.addLayout(yk_bar)
 
         self.tbl_yk_accs = QTableWidget()
-        _style_table(self.tbl_yk_accs, ["移动爱家账号", "VSS 有效期", "sdToken 有效期", "设备与状态"], stretch_cols=(3,))
+        _style_table(self.tbl_yk_accs, ["移动爱家账号", "VSS 有效期", "sdToken 有效期", "设备与状态"], stretch_cols=(3,), center_cols=(1, 2))
         self.tbl_yk_accs.setFixedHeight(112)
         clay.addWidget(self.tbl_yk_accs)
         lay.addWidget(card)
@@ -5280,7 +5443,9 @@ class MainWindow(QMainWindow):
             left_txt = f"剩余 {days:.1f} 天（自动续期）" if days is not None else "有效（自动续期）"
             st_txt = "● 直传通道就绪" + (f" · 已挂载 {self.mounts[acc]['drive']}:" if acc in self.mounts else "")
             self.tbl_accs.setItem(i, 0, QTableWidgetItem(acc))
-            self.tbl_accs.setItem(i, 1, QTableWidgetItem(left_txt))
+            it_left = QTableWidgetItem(left_txt)
+            it_left.setTextAlignment(Qt.AlignCenter)
+            self.tbl_accs.setItem(i, 1, it_left)
             it_st = QTableWidgetItem(st_txt)
             it_st.setForeground(QColor("#248A3D"))
             self.tbl_accs.setItem(i, 2, it_st)
@@ -5291,8 +5456,12 @@ class MainWindow(QMainWindow):
             vl = (a["vss_expire"] / 1000.0 - now) / 3600.0 if a["vss_expire"] else 0
             sl = (a["token_expire"] / 1000.0 - now) / 3600.0 if a["token_expire"] else 0
             self.tbl_yk_accs.setItem(i, 0, QTableWidgetItem(a["phone"]))
-            self.tbl_yk_accs.setItem(i, 1, QTableWidgetItem(f"约剩 {max(0, vl):.1f}h" if a["vss_expire"] else "有效"))
-            self.tbl_yk_accs.setItem(i, 2, QTableWidgetItem(f"约剩 {max(0, sl):.1f}h" if a["token_expire"] else "有效"))
+            it_vss = QTableWidgetItem(f"约剩 {max(0, vl):.1f}h" if a["vss_expire"] else "有效")
+            it_vss.setTextAlignment(Qt.AlignCenter)
+            self.tbl_yk_accs.setItem(i, 1, it_vss)
+            it_sd = QTableWidgetItem(f"约剩 {max(0, sl):.1f}h" if a["token_expire"] else "有效")
+            it_sd.setTextAlignment(Qt.AlignCenter)
+            self.tbl_yk_accs.setItem(i, 2, it_sd)
             if a.get("last_error"):
                 st_it = QTableWidgetItem(f"● 异常：{a['last_error'][:50]}")
                 st_it.setForeground(QColor("#D70015"))

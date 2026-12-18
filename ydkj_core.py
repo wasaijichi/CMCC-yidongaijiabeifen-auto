@@ -85,9 +85,16 @@ def _record_login_fields(state_file, tag, data):
             "tag": tag,
             "fields": {str(k): _mask_val(v) for k, v in data.items()},
         })
-        rows = rows[-20:]
-        with open(path, "w", encoding="utf-8") as f:
+        rows = rows[-50:]
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
             json.dump(rows, f, ensure_ascii=False, indent=2)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except OSError:
+                pass
+        os.replace(tmp, path)
     except Exception:
         pass
 
@@ -595,14 +602,57 @@ class YdkjClient:
 
     # ---------- 回放 ----------
     def get_playback_channels(self, mac_id, start, end):
-        """查询可用回放时段(unix 秒)"""
-        resp = vss_post(
-            '/vss/biz/gateway/camera_stream/appapi/playback/getLiveChannel',
-            {'macId': mac_id, 'startTime': int(start), 'endTime': int(end)},
-            self.device_id, self.vss_token)
-        if resp.get('code') != 0:
-            raise RuntimeError('getLiveChannel: %s' % resp.get('msg'))
-        return resp.get('data') or []
+        """查询可用回放时段(unix 秒)。跨度 >24h 时自动按 <=86400s 分片查询并合并连续段。"""
+        s0, e0 = int(start), int(end)
+        if e0 - s0 <= 86400:
+            resp = vss_post(
+                '/vss/biz/gateway/camera_stream/appapi/playback/getLiveChannel',
+                {'macId': mac_id, 'startTime': s0, 'endTime': e0},
+                self.device_id, self.vss_token)
+            if resp.get('code') != 0:
+                raise RuntimeError('getLiveChannel: %s' % resp.get('msg'))
+            return resp.get('data') or []
+        all_segs = []
+        cur = s0
+        while cur < e0:
+            chunk_end = min(cur + 86400, e0)
+            resp = vss_post(
+                '/vss/biz/gateway/camera_stream/appapi/playback/getLiveChannel',
+                {'macId': mac_id, 'startTime': int(cur), 'endTime': int(chunk_end)},
+                self.device_id, self.vss_token)
+            if resp.get('code') != 0:
+                raise RuntimeError('getLiveChannel: %s' % resp.get('msg'))
+            for seg in (resp.get('data') or []):
+                if isinstance(seg, dict):
+                    all_segs.append(dict(seg))
+            cur = chunk_end
+        if not all_segs:
+            return []
+        norm = []
+        for seg in all_segs:
+            try:
+                st = int(seg.get('start_time', seg.get('startTime')))
+                ed = int(seg.get('end_time', seg.get('endTime')))
+            except (TypeError, ValueError):
+                continue
+            if st > 10 ** 12:
+                st //= 1000
+            if ed > 10 ** 12:
+                ed //= 1000
+            if ed <= st:
+                continue
+            norm.append((st, ed))
+        if not norm:
+            return []
+        norm.sort(key=lambda x: (x[0], x[1]))
+        merged = []
+        for st, ed in norm:
+            if merged and st <= merged[-1][1] + 2:
+                if ed > merged[-1][1]:
+                    merged[-1] = (merged[-1][0], ed)
+            else:
+                merged.append((st, ed))
+        return [{'start_time': a, 'end_time': b} for a, b in merged]
 
     def create_playback(self, mac_id, start, end):
         """创建回放会话 → HLS 流地址 (注意: 此接口用毫秒时间戳!)"""
