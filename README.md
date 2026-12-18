@@ -1,10 +1,18 @@
-# 移动爱家监控备份助手 v1.0.7
+# 移动爱家监控备份助手 v1.0.8
 
-> 开源项目主页：[https://github.com/wasaijichi/CMCC-yidongaijiabeifen-auto](https://github.com/wasaijichi/CMCC-yidongaijiabeifen-auto) · 作者：**Wasaijichi** · [下载最新 v1.0.7 绿色单文件版](https://github.com/wasaijichi/CMCC-yidongaijiabeifen-auto/releases/tag/v1.0.7)
+> 开源项目主页：[https://github.com/wasaijichi/CMCC-yidongaijiabeifen-auto](https://github.com/wasaijichi/CMCC-yidongaijiabeifen-auto) · 作者：**Wasaijichi** · [下载最新 v1.0.8 绿色单文件版](https://github.com/wasaijichi/CMCC-yidongaijiabeifen-auto/releases/tag/v1.0.8)
 
 基于 **PySide6 (Qt 6) Apple macOS Sequoia 极简美学与 2× HiDPI SF Symbols 矢量图标** 打造的全新一体化 Windows 桌面软件：将 **中国移动云盘直传上传/下载** 与 **移动爱家摄像头云回放自动备份** 深度融合，全程走移动云盘个人直传通道（**无需挂载本地磁盘、无需 WinFsp**），针对 **移动云电脑（8H16G / 100Mbps 对等宽带）7×24 小时无人值守挂机** 专项优化，全部默认缓存与配置严格保存在 **软件当前目录 `data\`** 下，开箱即用。
 
 ---
+
+## v1.0.8 体验升级（扫描/查漏/复查实时进度弹窗 + 彻底根治删缓存遗留「本地文件不存在」僵尸失败）
+
+- **新增 Apple 风格实时进度弹窗（`ScanProgressDialog`）**：点击 **「扫描补漏 / 查漏补缺」**、**「抢救 1-2 天」**、**「整日冷备份」**、**「复查云端文件完整性」** 均立即弹出实时进度窗口，展示扫描时间窗口、实时百分比进度条、逐台摄像头 / 逐云盘目录实时扫描明细、累计新入队/已覆盖计数及已耗时，支持「隐藏到后台继续」，不再无声无息干等。
+- **彻底根治手动删本地缓存留下的 `[UPLOAD] 本地文件不存在` 僵尸失败记录**：
+  - 直传上传线程遇到已被手动移除的监控缓存文件时，自动静默清理失效断点并取消任务（交由后续扫描补漏按完整 30 分钟切片重拉），**不再无限重试刷屏红色 `上传失败`**；
+  - 历史遗留的 `[UPLOAD] 本地文件不存在` 僵尸记录自动归灰（不混入红色「失败待补」、不被「一键重传」误重新拉流旧碎片），点击 **「清理已过期记录」** 或 **「清空待传队列」** 即可一键清除（`data\failed_uploads\` 中磁盘真实存在的待补 MP4 仍 100% 保护）。
+- **自动化回归测试扩充至 70 项（70 / 70 全绿）**。
 
 ## v1.0.7 全面稳态升级（根治 3 分钟碎片 + 云盘双向对账消错 + 7×24 防爆巡检 + 清空队列与碎片重拉）
 

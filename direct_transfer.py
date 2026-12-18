@@ -3112,7 +3112,23 @@ class DirectTransferEngine:
                     except Exception:
                         pass
                 if job["kind"] == "upload" and job.get("scope") == "backup" and not self.board.is_cancelled(tid):
-                    failed_local = self._move_backup_to_failed(job.get("local_path") or "", job.get("backup_meta") or {})
+                    cur_lp = str(job.get("local_path") or "").strip()
+                    if not cur_lp or not os.path.isfile(cur_lp):
+                        # 本地缓存文件已被手动删除/移除：静默清理该失效断点，交由扫描补漏按整片重拉，绝不无限重试刷屏红错
+                        if jkey:
+                            self.journal.finish(jkey)
+                        with self._jobs_lock:
+                            if jkey:
+                                self._active_jkeys.discard(jkey)
+                            self._failed_jobs.pop(tid, None)
+                            self._paused_jobs.pop(tid, None)
+                            self._retry_backup_jobs = [
+                                (ts_r, rj) for ts_r, rj in self._retry_backup_jobs if rj.get("tid") != tid
+                            ]
+                        self.board.set_state(tid, "cancelled", note="本地缓存已删除，等待重新扫描补齐")
+                        self.log_cb(f"[直传] 监控上传任务 #{tid} 本地缓存已不存在，已清理失效断点（交由扫描补漏整片重拉）")
+                        continue
+                    failed_local = self._move_backup_to_failed(cur_lp, job.get("backup_meta") or {})
                     if jkey:
                         self.journal.update_local_path(jkey, failed_local)
                     job["local_path"] = failed_local

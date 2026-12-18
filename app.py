@@ -90,7 +90,7 @@ except ImportError:
     qrcode = None
 
 APP_NAME = "移动爱家监控备份助手"
-APP_VERSION = "1.0.7"
+APP_VERSION = "1.0.8"
 GITHUB_REPO_URL = "https://github.com/wasaijichi/CMCC-yidongaijiabeifen-auto"
 GITHUB_AUTHOR = "Wasaijichi"
 AVAILABLE_DRIVES = [chr(c) for c in range(ord("M"), ord("Z") + 1)]
@@ -2289,6 +2289,222 @@ class Timeline24hBar(QWidget):
             p.end()
 
 
+# ---------- 弹窗 4.5：扫描补漏 / 查漏补缺 / 云端复查实时进度 ----------
+
+class ScanProgressDialog(QDialog):
+    """Apple 极简风扫描与对账实时进度弹窗（展示当前进度、时间窗口、逐台扫描明细与最终汇总）。"""
+
+    def __init__(
+        self,
+        parent,
+        title: str,
+        icon_name: str = "search",
+        kpi_labels: tuple[str, str, str] = ("新入队", "已覆盖跳过", "录像段"),
+    ):
+        super().__init__(parent)
+        self._bridge = _UiBridge(self)
+        self._closed = False
+        self._finished = False
+        self._t0 = time.monotonic()
+        self._kpi_labels = kpi_labels
+        self.setWindowTitle(title)
+        self.setWindowFlags(self.windowFlags() | Qt.MSWindowsFixedSizeDialogHint)
+        self.setFixedSize(560, 420)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(20, 18, 20, 16)
+        root.setSpacing(12)
+
+        # 顶部标题行
+        hdr = QHBoxLayout()
+        hdr.setSpacing(12)
+        ic_box = QLabel()
+        ic_box.setFixedSize(36, 36)
+        ic_box.setAlignment(Qt.AlignCenter)
+        ic_box.setStyleSheet("background:#EAF3FF; border-radius:10px;")
+        ic_box.setPixmap(sf_pixmap(icon_name, color="#007AFF", size=20))
+        hdr.addWidget(ic_box)
+
+        title_col = QVBoxLayout()
+        title_col.setSpacing(2)
+        self.lbl_title = QLabel(title)
+        self.lbl_title.setStyleSheet("font-size:15px; font-weight:700; color:#1D1D1F;")
+        self.lbl_sub = QLabel("正在初始化扫描任务…")
+        self.lbl_sub.setStyleSheet("font-size:11.5px; color:#6E6E73;")
+        title_col.addWidget(self.lbl_title)
+        title_col.addWidget(self.lbl_sub)
+        hdr.addLayout(title_col, 1)
+
+        self.lbl_elapsed = QLabel("0.0s")
+        self.lbl_elapsed.setStyleSheet("font-size:12px; color:#8E8E93; font-weight:600;")
+        hdr.addWidget(self.lbl_elapsed, 0, Qt.AlignTop)
+        root.addLayout(hdr)
+
+        # 进度卡片
+        card = QFrame()
+        card.setStyleSheet(
+            "QFrame { background:#F5F5F7; border:1px solid #E5E5EA; border-radius:12px; }"
+        )
+        cl = QVBoxLayout(card)
+        cl.setContentsMargins(14, 12, 14, 12)
+        cl.setSpacing(8)
+
+        step_row = QHBoxLayout()
+        self.lbl_step = QLabel("正在准备…")
+        self.lbl_step.setStyleSheet("font-size:12.5px; font-weight:600; color:#1D1D1F; border:none; background:transparent;")
+        self.lbl_pct = QLabel("准备中")
+        self.lbl_pct.setStyleSheet("font-size:12px; font-weight:700; color:#007AFF; border:none; background:transparent;")
+        step_row.addWidget(self.lbl_step, 1)
+        step_row.addWidget(self.lbl_pct)
+        cl.addLayout(step_row)
+
+        self.pbar = QProgressBar()
+        self.pbar.setFixedHeight(8)
+        self.pbar.setTextVisible(False)
+        self.pbar.setRange(0, 0)
+        self.pbar.setStyleSheet(
+            "QProgressBar { background:#E5E5EA; border:none; border-radius:4px; }"
+            "QProgressBar::chunk { background:#007AFF; border-radius:4px; }"
+        )
+        cl.addWidget(self.pbar)
+
+        kpi_row = QHBoxLayout()
+        kpi_row.setSpacing(10)
+        self._kpi_vals = []
+        for idx, name in enumerate(kpi_labels):
+            pill = QLabel(f"{name}：0")
+            col = "#007AFF" if idx == 0 else ("#34C759" if idx == 1 else "#6E6E73")
+            pill.setStyleSheet(
+                f"font-size:11.5px; font-weight:600; color:{col}; "
+                "background:#FFFFFF; border:1px solid #E5E5EA; border-radius:8px; padding:4px 10px;"
+            )
+            kpi_row.addWidget(pill)
+            self._kpi_vals.append(pill)
+        kpi_row.addStretch()
+        cl.addLayout(kpi_row)
+        root.addWidget(card)
+
+        # 实时扫描明细框
+        lbl_log_t = QLabel("实时扫描进度明细")
+        lbl_log_t.setStyleSheet("font-size:11.5px; font-weight:600; color:#6E6E73;")
+        root.addWidget(lbl_log_t)
+
+        self.txt_detail = QPlainTextEdit()
+        self.txt_detail.setReadOnly(True)
+        self.txt_detail.setMaximumBlockCount(400)
+        self.txt_detail.setStyleSheet(
+            "QPlainTextEdit { background:#FFFFFF; border:1px solid #E5E5EA; border-radius:10px; "
+            "padding:8px 10px; font-size:12px; color:#1D1D1F; }"
+        )
+        root.addWidget(self.txt_detail, 1)
+
+        # 底部操作条
+        foot = QHBoxLayout()
+        self.lbl_hint = QLabel("隐藏弹窗后扫描仍会在后台继续完成")
+        self.lbl_hint.setStyleSheet("font-size:11.5px; color:#8E8E93;")
+        foot.addWidget(self.lbl_hint, 1)
+        self.btn_close = _btn("隐藏到后台继续", "soft", self.close)
+        foot.addWidget(self.btn_close)
+        root.addLayout(foot)
+
+        self._timer = QTimer(self)
+        self._timer.setInterval(200)
+        self._timer.timeout.connect(self._tick_elapsed)
+        self._timer.start()
+
+    def _tick_elapsed(self):
+        if self._finished:
+            self._timer.stop()
+            return
+        self.lbl_elapsed.setText(f"{time.monotonic() - self._t0:.1f}s")
+
+    def closeEvent(self, event):
+        self._closed = True
+        try:
+            self._timer.stop()
+        except Exception:
+            pass
+        super().closeEvent(event)
+
+    def post_progress(self, ev: dict):
+        if self._closed:
+            return
+        self._bridge.call(lambda e=dict(ev): self._apply_progress(e))
+
+    def _apply_progress(self, ev: dict):
+        if self._closed:
+            return
+        win_str = str(ev.get("window_str") or "").strip()
+        if win_str:
+            self.lbl_sub.setText(f"扫描范围：{win_str}")
+        label = str(ev.get("label") or "").strip()
+        if label:
+            self.lbl_step.setText(label)
+        cur = int(ev.get("current") or 0)
+        tot = int(ev.get("total") or 0)
+        if tot > 0:
+            if self.pbar.maximum() != tot:
+                self.pbar.setRange(0, tot)
+            val = max(0, min(tot, cur))
+            self.pbar.setValue(val)
+            pct = int(round(val * 100.0 / tot))
+            self.lbl_pct.setText(f"{pct}%")
+        else:
+            if self.pbar.maximum() != 0:
+                self.pbar.setRange(0, 0)
+            self.lbl_pct.setText("读取中")
+
+        k0, k1, k2 = self._kpi_labels
+        if "queued" in ev:
+            self._kpi_vals[0].setText(f"{k0}：{int(ev.get('queued') or 0)}")
+        if "skipped" in ev:
+            self._kpi_vals[1].setText(f"{k1}：{int(ev.get('skipped') or 0)}")
+        if "segments" in ev:
+            self._kpi_vals[2].setText(f"{k2}：{int(ev.get('segments') or 0)}")
+
+        detail = str(ev.get("detail") or "").strip()
+        if detail:
+            self.txt_detail.appendPlainText(detail)
+            sb = self.txt_detail.verticalScrollBar()
+            if sb is not None:
+                sb.setValue(sb.maximum())
+
+    def post_finished(self, ok: bool, summary: str, kpi_vals: Optional[tuple[int, int, int]] = None):
+        if self._closed:
+            return
+        self._bridge.call(lambda: self._apply_finished(ok, summary, kpi_vals))
+
+    def _apply_finished(self, ok: bool, summary: str, kpi_vals: Optional[tuple[int, int, int]] = None):
+        if self._closed:
+            return
+        self._finished = True
+        self._timer.stop()
+        self.lbl_elapsed.setText(f"耗时 {time.monotonic() - self._t0:.1f}s")
+        self.pbar.setRange(0, 100)
+        self.pbar.setValue(100)
+        color = "#34C759" if ok else "#FF3B30"
+        self.pbar.setStyleSheet(
+            "QProgressBar { background:#E5E5EA; border:none; border-radius:4px; }"
+            f"QProgressBar::chunk {{ background:{color}; border-radius:4px; }}"
+        )
+        self.lbl_pct.setText("已完成" if ok else "未执行")
+        self.lbl_pct.setStyleSheet(f"font-size:12px; font-weight:700; color:{color}; border:none; background:transparent;")
+        self.lbl_step.setText(summary)
+        if kpi_vals is not None:
+            for idx, v in enumerate(kpi_vals[:3]):
+                self._kpi_vals[idx].setText(f"{self._kpi_labels[idx]}：{int(v)}")
+        if summary:
+            self.txt_detail.appendPlainText(f"\n{'✓' if ok else '⚠'} {summary}")
+            sb = self.txt_detail.verticalScrollBar()
+            if sb is not None:
+                sb.setValue(sb.maximum())
+        self.lbl_hint.setText("扫描结果已自动同步到拉流与归档队列" if ok else "请检查提示后重试")
+        self.btn_close.setText("完成")
+        self.btn_close.setProperty("variant", "primary")
+        self.btn_close.style().unpolish(self.btn_close)
+        self.btn_close.style().polish(self.btn_close)
+
+
 # ---------- 弹窗 5：钉钉机器人推送设置 ----------
 
 class DingTalkSettingsDialog(QDialog):
@@ -3504,7 +3720,7 @@ class MainWindow(QMainWindow):
         self.backup.set_paused(False)
         self._refresh_backup_ui()
         if mode == "continuous":
-            self._bk_scan_now()
+            self._bk_scan_now(show_dialog=False)
         else:
             hr = int(self.backup.get_config().get("day_hour", 1) or 0)
             if QMessageBox.question(
@@ -3533,48 +3749,107 @@ class MainWindow(QMainWindow):
             f"已扫描本地防崩溃缓存：\n新恢复待传任务 {r['uploads']} 个，断点下载 {r['downloads']} 个，继续暂停/失败任务 {n} 个。",
         )
 
-    def _bk_scan_now(self):
+    def _run_with_scan_dialog(
+        self,
+        title: str,
+        icon_name: str,
+        worker_fn,
+        kpi_labels: tuple[str, str, str] = ("新入队", "已覆盖跳过", "录像段"),
+        summary_fn=None,
+    ):
+        dlg = ScanProgressDialog(self, title=title, icon_name=icon_name, kpi_labels=kpi_labels)
+        dlg.setModal(False)
+        dlg.show()
+        dlg.raise_()
+
         def _work():
-            r = self.backup.scan_once(force=True)
-            if not r.get("ok"):
-                self.bridge.call(lambda: QMessageBox.warning(self, "扫描提示", r.get("msg") or "扫描未执行"))
+            try:
+                res = worker_fn(dlg.post_progress) or {}
+                ok = bool(res.get("ok", True)) if "ok" in res else True
+                if callable(summary_fn):
+                    summary, kpis = summary_fn(res)
+                else:
+                    summary = (
+                        f"扫描完成：新入队 {res.get('queued', 0)} 片，已覆盖跳过 {res.get('skipped', 0)} 片"
+                        if ok
+                        else str(res.get("msg") or "扫描未执行")
+                    )
+                    kpis = (
+                        int(res.get("queued", 0) or 0),
+                        int(res.get("skipped", 0) or 0),
+                        int(res.get("segments", 0) or 0),
+                    )
+                dlg.post_finished(ok, summary, kpis)
+            except Exception as exc:
+                dlg.post_finished(False, f"扫描异常：{str(exc)[:160]}")
             self.bridge.call(self._refresh_backup_ui)
+            self.bridge.call(lambda: self._refresh_upload_records_ui(force=True))
 
         threading.Thread(target=_work, daemon=True).start()
+        return dlg
+
+    def _bk_scan_now(self, _checked: bool = False, *, show_dialog: bool = True):
+        if not show_dialog:
+            def _silent_work():
+                r = self.backup.scan_once(force=True)
+                if not r.get("ok"):
+                    self.bridge.call(lambda: QMessageBox.warning(self, "扫描提示", r.get("msg") or "扫描未执行"))
+                self.bridge.call(self._refresh_backup_ui)
+
+            threading.Thread(target=_silent_work, daemon=True).start()
+            return
+        self._run_with_scan_dialog(
+            title="扫描补漏 / 查漏补缺",
+            icon_name="search",
+            worker_fn=lambda cb: self.backup.scan_once(force=True, on_progress=cb),
+            kpi_labels=("新入队", "已覆盖跳过", "录像段"),
+            summary_fn=lambda r: (
+                (
+                    f"扫描补漏完成：共扫描 {r.get('devices_cloud', 0)} 台云存摄像头，"
+                    f"新入队 {r.get('queued', 0)} 片，跳过已覆盖 {r.get('skipped', 0)} 片"
+                    if r.get("ok")
+                    else (r.get("msg") or "扫描未执行")
+                ),
+                (int(r.get("queued", 0) or 0), int(r.get("skipped", 0) or 0), int(r.get("segments", 0) or 0)),
+            ),
+        )
 
     def _bk_cold_day(self):
         default_day = time.strftime("%Y-%m-%d", time.localtime(time.time() - 86400))
         ds, ok = QInputDialog.getText(self, "整日冷备份", "请输入要备份的日期（YYYY-MM-DD）：", text=default_day)
         if not ok or not ds.strip():
             return
-
-        def _work():
-            try:
-                r = self.backup.backup_day(ds.strip())
-                msg = (
-                    f"日期 {ds} 整日冷备份已入队：{r.get('queued', 0)} 片（跳过已备份 {r.get('skipped', 0)} 片）"
+        day_s = ds.strip()
+        self._run_with_scan_dialog(
+            title=f"整日冷备份 · {day_s}",
+            icon_name="calendar",
+            worker_fn=lambda cb: self.backup.backup_day(day_s, on_progress=cb),
+            kpi_labels=("新入队", "已覆盖跳过", "录像段"),
+            summary_fn=lambda r: (
+                (
+                    f"日期 {day_s} 整日冷备份已入队：{r.get('queued', 0)} 片（跳过已备份 {r.get('skipped', 0)} 片）"
                     if r.get("ok")
                     else (r.get("msg") or "失败")
-                )
-                self.bridge.call(lambda: QMessageBox.information(self, "整日冷备份", msg))
-                self.bridge.call(self._refresh_backup_ui)
-            except Exception as exc:
-                self.bridge.call(lambda e=exc: QMessageBox.critical(self, "错误", str(e)))
-
-        threading.Thread(target=_work, daemon=True).start()
+                ),
+                (int(r.get("queued", 0) or 0), int(r.get("skipped", 0) or 0), int(r.get("segments", 0) or 0)),
+            ),
+        )
 
     def _bk_gap_fill(self):
-        def _work():
-            r = self.backup.backup_gap(scope="yesterday")
-            msg = (
-                f"查漏补缺完成：新入队 {r.get('queued', 0)} 片，跳过已备份 {r.get('skipped', 0)} 片"
-                if r.get("ok")
-                else (r.get("msg") or "失败")
-            )
-            self.bridge.call(lambda: QMessageBox.information(self, "查漏补缺", msg))
-            self.bridge.call(self._refresh_backup_ui)
-
-        threading.Thread(target=_work, daemon=True).start()
+        self._run_with_scan_dialog(
+            title="查漏补缺",
+            icon_name="search",
+            worker_fn=lambda cb: self.backup.backup_gap(scope="yesterday", on_progress=cb),
+            kpi_labels=("新入队", "已覆盖跳过", "录像段"),
+            summary_fn=lambda r: (
+                (
+                    f"查漏补缺完成：新入队 {r.get('queued', 0)} 片，跳过已备份 {r.get('skipped', 0)} 片"
+                    if r.get("ok")
+                    else (r.get("msg") or "失败")
+                ),
+                (int(r.get("queued", 0) or 0), int(r.get("skipped", 0) or 0), int(r.get("segments", 0) or 0)),
+            ),
+        )
 
     def _bk_requeue_missing(self):
         r = self.backup.requeue_missing()
@@ -3582,21 +3857,21 @@ class MainWindow(QMainWindow):
         self._refresh_backup_ui()
 
     def _bk_verify_cloud(self):
-        def _work():
-            r = self.backup.verify_cloud(force=True)
-            self.bridge.call(
-                lambda: QMessageBox.information(
-                    self,
-                    "云端复查完成",
-                    f"云端确认存在：{r.get('ok', 0)} 片\n"
-                    f"云端缺失：{r.get('missing', 0)} 片\n"
-                    f"云盘反向补录：{r.get('reconciled', 0)} 片\n"
-                    f"自动消除旧失败：{r.get('cleared_fails', 0)} 条",
-                )
-            )
-            self.bridge.call(self._refresh_backup_ui)
-
-        threading.Thread(target=_work, daemon=True).start()
+        self._run_with_scan_dialog(
+            title="复查云端文件完整性（双向对账）",
+            icon_name="cloud",
+            worker_fn=lambda cb: self.backup.verify_cloud(force=True, on_progress=cb),
+            kpi_labels=("云盘补录", "云端存在", "云端缺失"),
+            summary_fn=lambda r: (
+                (
+                    f"云端复查完成：存在 {r.get('ok', 0)} 片 · 缺失 {r.get('missing', 0)} 片 · "
+                    f"云盘反向补录 {r.get('reconciled', 0)} 片 · 自动消错 {r.get('cleared_fails', 0)} 条"
+                    if not r.get("note")
+                    else str(r.get("note"))
+                ),
+                (int(r.get("reconciled", 0) or 0), int(r.get("ok", 0) or 0), int(r.get("missing", 0) or 0)),
+            ),
+        )
 
     def _bk_cleanup_short_fragments(self):
         preview = self.backup.cleanup_short_fragments_and_repull(max_minutes=10, dry_run=True)
@@ -3660,11 +3935,24 @@ class MainWindow(QMainWindow):
         if reply != QMessageBox.Yes:
             return
         r = self.transfer.purge_scope(scope=scope, delete_backup_cache=is_bk)
+        cleared_stale = 0
+        if is_bk:
+            try:
+                cr = self.backup.clear_expired_fail_records() or {}
+                cleared_stale = int(cr.get("removed", 0) or 0)
+            except Exception:
+                cleared_stale = 0
         self._refresh_transfers_ui()
         self._refresh_backup_ui()
+        try:
+            self._refresh_upload_records_ui(force=True)
+        except Exception:
+            pass
         msg = f"已取消 {r.get('cancelled', 0)} 条任务，清除断点账本 {r.get('journal_cleared', 0)} 条"
         if r.get("deleted_files"):
             msg += f"，清理本地缓存 {r['deleted_files']} 个（释放 {fmt_bytes(r.get('freed_bytes', 0))}）"
+        if cleared_stale:
+            msg += f"，同步清理失效失败记录 {cleared_stale} 条"
         QMessageBox.information(self, "已清空队列", msg)
 
     def _bk_speedtest(self):
@@ -3713,20 +4001,21 @@ class MainWindow(QMainWindow):
         if not ok:
             return
         days = 2.0 if "2 天" in choice else (1.0 if "1 天" in choice else 3.0)
-
-        def _work():
-            r = self.backup.rescue_earliest_days(days=days)
-            msg = (
-                f"紧急抢救已启动（范围 {r.get('window_str', '')}）：\n"
-                f"新入队 {r.get('queued', 0)} 片（跳过已备份/已缓存 {r.get('skipped', 0)} 片），\n"
-                f"正按最老优先全速抢救至本地缓存池！"
-                if r.get("ok")
-                else (r.get("msg") or "未能启动")
-            )
-            self.bridge.call(lambda: QMessageBox.information(self, "紧急抢救", msg))
-            self.bridge.call(self._refresh_backup_ui)
-
-        threading.Thread(target=_work, daemon=True).start()
+        self._run_with_scan_dialog(
+            title=f"紧急抢救最早 {days:g} 天录像",
+            icon_name="bolt",
+            worker_fn=lambda cb: self.backup.rescue_earliest_days(days=days, on_progress=cb),
+            kpi_labels=("新入队", "已覆盖跳过", "录像段"),
+            summary_fn=lambda r: (
+                (
+                    f"紧急抢救已启动（{r.get('window_str', '')}）：新入队 {r.get('queued', 0)} 片，"
+                    f"跳过已备份/已缓存 {r.get('skipped', 0)} 片"
+                    if r.get("ok")
+                    else (r.get("msg") or "未能启动")
+                ),
+                (int(r.get("queued", 0) or 0), int(r.get("skipped", 0) or 0), int(r.get("segments", 0) or 0)),
+            ),
+        )
 
     def _bk_open_bw_calc(self):
         SmartRecommendDialog(self, self.backup, self._refresh_backup_ui).exec()
@@ -4395,6 +4684,9 @@ class MainWindow(QMainWindow):
         self.ur_fail_btns["全部"].setChecked(True)
         fb_row.addStretch()
         self.btn_ur_clear_expired = _btn("清理已过期记录", "soft", self._ur_clear_expired, "trash")
+        self.btn_ur_clear_expired.setToolTip(
+            "一键清理：1) 已超过爱家云存保留期的拉流失败；2) 本地缓存已删除的失效上传失败（failed_uploads 中真实存在的 MP4 绝不清理）"
+        )
         fb_row.addWidget(self.btn_ur_clear_expired)
         self.btn_ur_push_fail_dingtalk = _btn("推送失败清单到钉钉", "soft", self._ur_push_failures_dingtalk, "upload")
         fb_row.addWidget(self.btn_ur_push_fail_dingtalk)
@@ -4896,7 +5188,9 @@ class MainWindow(QMainWindow):
             self._refresh_upload_records_ui(force=True)
         except Exception:
             pass
-        QMessageBox.information(self, "清理完成", f"已清理 {n} 条超期拉流失败记录")
+        QMessageBox.information(
+            self, "清理完成", f"已清理 {n} 条超期拉流失败记录（含本地缓存已失效记录，保留 failed_uploads 中真实待补文件）"
+        )
 
     def _ur_retry_all_failed(self):
         try:

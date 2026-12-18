@@ -1686,7 +1686,16 @@ class CameraBackupManager:
 
     # ---------------- 扫描 / 整日冷备份 / 查漏补缺 ----------------
 
-    def scan_once(self, force: bool = False) -> dict:
+    @staticmethod
+    def _emit_progress(cb: Optional[Callable[[dict], None]], payload: dict):
+        if not callable(cb):
+            return
+        try:
+            cb(dict(payload))
+        except Exception:
+            pass
+
+    def scan_once(self, force: bool = False, on_progress: Optional[Callable[[dict], None]] = None) -> dict:
         cfg = self.get_config()
         if not cfg.get("enabled") and not force:
             return {"ok": False, "msg": "自动备份未开启"}
@@ -1700,6 +1709,10 @@ class CameraBackupManager:
                 return {"ok": False, "msg": "正在扫描"}
             self.scanning = True
         try:
+            self._emit_progress(on_progress, {
+                "stage": "init", "current": 0, "total": 0,
+                "label": "正在校验云盘直传通道与磁盘空间…",
+            })
             target = self.resolve_target()
             if not target:
                 self.last_error = "尚未登录移动云盘账号（直传通道未就绪）"
@@ -1718,11 +1731,17 @@ class CameraBackupManager:
             ws, we = self._scan_window(now, cfg, deep)
             ws = min(ws, we - 600)
             if we - ws < 600:
-                return {"ok": True, "queued": 0, "msg": "归档窗口不足"}
+                return {"ok": True, "queued": 0, "skipped": 0, "msg": "归档窗口不足"}
+            win_str = f"{_fmt(ws, '%m-%d %H:%M')} ~ {_fmt(we, '%m-%d %H:%M')}"
 
             self._prune_state(now)
             slice_sec = max(60, int(cfg.get("slice_min", 30)) * 60)
 
+            self._emit_progress(on_progress, {
+                "stage": "init", "current": 0, "total": 0,
+                "window_str": win_str,
+                "label": "正在读取移动爱家摄像头列表…",
+            })
             try:
                 devs = self.yk.get_devices(force=True) or []
                 self._refresh_name_disambig(devs)
@@ -1741,9 +1760,8 @@ class CameraBackupManager:
                             self._state_dirty = True
 
             only = set(cfg.get("devices") or [])
-            pending = []
-            queued = segs = n_dev = n_cloud = cooldown_skipped = 0
-            cov_cache = {}
+            cloud_devs = []
+            n_dev = 0
             for d in devs:
                 mac = d.get("mac_id")
                 if not mac:
@@ -1753,14 +1771,36 @@ class CameraBackupManager:
                     continue
                 if d.get("cloud_status") != 1:
                     continue
-                n_cloud += 1
+                cloud_devs.append(d)
+            n_cloud = len(cloud_devs)
+            pending = []
+            queued = skipped = segs = cooldown_skipped = 0
+            cov_cache = {}
+            for idx, d in enumerate(cloud_devs, 1):
+                mac = d.get("mac_id")
+                nm = self.device_name(mac, d)
+                self._emit_progress(on_progress, {
+                    "stage": "camera", "current": idx - 1, "total": n_cloud,
+                    "window_str": win_str,
+                    "camera": nm,
+                    "label": f"正在扫描 [{idx}/{n_cloud}] {nm}…",
+                    "queued": len(pending), "skipped": skipped, "segments": segs,
+                })
                 try:
                     # 查询右边界直达当前时刻 now，而非安全窗口 we：正在录制的段会真实返回 e0 >= we/now，避免被误判为“已结束”而切出 3 分钟碎片
                     chs = self.yk.get_playback_channels(mac, int(ws), int(now)) or []
                 except Exception as exc:
-                    self.log(f"[backup] {mac[-6:]} 获取回放列表失败: {str(exc)[:100]}")
+                    err_short = str(exc)[:100]
+                    self.log(f"[backup] {mac[-6:]} 获取回放列表失败: {err_short}")
+                    self._emit_progress(on_progress, {
+                        "stage": "camera_done", "current": idx, "total": n_cloud,
+                        "window_str": win_str, "camera": nm,
+                        "label": f"[{idx}/{n_cloud}] {nm} 查询失败",
+                        "detail": f"✗ {nm}：获取回放列表失败（{err_short}）",
+                        "queued": len(pending), "skipped": skipped, "segments": segs,
+                    })
                     continue
-                nm = self.device_name(mac, d)
+                cam_new = cam_skip = cam_segs = 0
                 for ch in chs:
                     try:
                         s0 = max(int(ws), int(ch["start_time"]))
@@ -1770,11 +1810,18 @@ class CameraBackupManager:
                     if e0 <= s0:
                         continue
                     segs += 1
+                    cam_segs += 1
                     # 已结束超过安全期的完整段：裁到 e0，连最后几秒尾巴都不漏；仍在录制的段：只取 <= we 的整片
                     seg_end = e0 if e0 <= we else int(we)
                     if seg_end <= s0:
                         continue
-                    for gap_a, gap_b in self._uncovered_intervals(mac, s0, seg_end, cov_cache, min_gap_sec=2):
+                    uncovered = self._uncovered_intervals(mac, s0, seg_end, cov_cache, min_gap_sec=2)
+                    if not uncovered:
+                        sk = max(1, (seg_end - s0 + slice_sec - 1) // slice_sec)
+                        skipped += sk
+                        cam_skip += sk
+                        continue
+                    for gap_a, gap_b in uncovered:
                         for a, b in self.split_slice(gap_a, gap_b, slice_sec):
                             # 正在录制/刚停不到60秒的最后一片不足 slice_sec 时先等它录满再切；真正停录超过60秒的尾片哪怕 2 秒也立刻归档！
                             if (e0 > we or e0 >= int(we) - 60) and b == seg_end and (b - a) < slice_sec:
@@ -1785,6 +1832,17 @@ class CameraBackupManager:
                                 cooldown_skipped += 1
                                 continue
                             pending.append((mac, a, b, nm))
+                            cam_new += 1
+                self._emit_progress(on_progress, {
+                    "stage": "camera_done", "current": idx, "total": n_cloud,
+                    "window_str": win_str, "camera": nm,
+                    "label": f"已扫描 [{idx}/{n_cloud}] {nm}",
+                    "detail": (
+                        f"✓ [{idx}/{n_cloud}] {nm}：{cam_segs} 段录像，发现缺失 {cam_new} 片"
+                        + (f"，已覆盖 {cam_skip} 片" if cam_skip else "")
+                    ),
+                    "queued": len(pending), "skipped": skipped, "segments": segs,
+                })
 
             if str(cfg.get("order_mode") or "time") == "camera":
                 pending.sort(key=lambda j: (j[0], j[1]))
@@ -1803,14 +1861,24 @@ class CameraBackupManager:
                 f"[backup] 扫描完成: 摄像头 {n_dev} 台(云存 {n_cloud} 台), {segs} 段录像, 新入队 {queued} 片, 队列 {self.q.qsize()}"
                 + (f", 冷却跳过 {cooldown_skipped} 片" if cooldown_skipped else "")
             )
-            return {
+            res = {
                 "ok": True,
                 "queued": queued,
+                "skipped": skipped,
                 "segments": segs,
                 "devices": n_dev,
                 "devices_cloud": n_cloud,
                 "cooldown_skipped": cooldown_skipped,
+                "window_str": win_str,
             }
+            self._emit_progress(on_progress, {
+                "stage": "done", "current": n_cloud, "total": max(1, n_cloud),
+                "window_str": win_str,
+                "label": f"扫描补漏完成：新入队 {queued} 片，已覆盖跳过 {skipped} 片",
+                "queued": queued, "skipped": skipped, "segments": segs,
+                "result": res,
+            })
+            return res
         finally:
             with self.lock:
                 self.scanning = False
@@ -2659,7 +2727,12 @@ class CameraBackupManager:
             },
         }
 
-    def rescue_earliest_days(self, days: float = 2.0, macs: Optional[list[str]] = None) -> dict:
+    def rescue_earliest_days(
+        self,
+        days: float = 2.0,
+        macs: Optional[list[str]] = None,
+        on_progress: Optional[Callable[[dict], None]] = None,
+    ) -> dict:
         """一键紧急抢救：先把最早 N 天（默认 2 天）内尚未备份的全部临期录像按最老优先抢救到本地防崩溃缓存。"""
         if self.cfg.get("paused"):
             return {"ok": False, "msg": "当前处于暂停状态，请先点击继续"}
@@ -2688,23 +2761,45 @@ class CameraBackupManager:
                 we = int(int(we) // slice_sec * slice_sec)
         if we <= ws:
             return {"ok": True, "queued": 0, "skipped": 0, "msg": "该窗口内没有可抢救片段"}
+        win_str = f"{_fmt(ws, '%m-%d %H:%M')} ~ {_fmt(we, '%m-%d %H:%M')}"
 
         only = set(macs or self.cfg.get("devices") or [])
+        self._emit_progress(on_progress, {
+            "stage": "init", "current": 0, "total": 0, "window_str": win_str,
+            "label": "正在读取摄像头列表并规划抢救窗口…",
+        })
         devs = self.yk.get_devices(force=True) or []
         self._refresh_name_disambig(devs)
+        cloud_devs = [
+            d for d in devs
+            if d.get("mac_id") and (not only or d.get("mac_id") in only) and d.get("cloud_status") == 1
+        ]
+        n_cloud = len(cloud_devs)
         pending = []
         skipped = segs = 0
         cov: dict = {}
-        for d in devs:
+        for idx, d in enumerate(cloud_devs, 1):
             mac = d.get("mac_id")
-            if not mac or (only and mac not in only) or d.get("cloud_status") != 1:
-                continue
             nm = self.device_name(mac, d)
+            self._emit_progress(on_progress, {
+                "stage": "camera", "current": idx - 1, "total": n_cloud,
+                "window_str": win_str, "camera": nm,
+                "label": f"正在扫描临期录像 [{idx}/{n_cloud}] {nm}…",
+                "queued": len(pending), "skipped": skipped, "segments": segs,
+            })
             try:
                 chs = self.yk.get_playback_channels(mac, int(ws), int(we)) or []
             except Exception as exc:
-                self.log(f"[backup] 紧急抢救查询 {nm} 失败: {str(exc)[:100]}")
+                err_short = str(exc)[:100]
+                self.log(f"[backup] 紧急抢救查询 {nm} 失败: {err_short}")
+                self._emit_progress(on_progress, {
+                    "stage": "camera_done", "current": idx, "total": n_cloud,
+                    "window_str": win_str, "camera": nm,
+                    "detail": f"✗ [{idx}/{n_cloud}] {nm}：查询失败（{err_short}）",
+                    "queued": len(pending), "skipped": skipped, "segments": segs,
+                })
                 continue
+            cam_new = cam_skip = 0
             for ch in chs:
                 try:
                     s0 = max(int(ws), int(ch["start_time"]))
@@ -2716,13 +2811,23 @@ class CameraBackupManager:
                 segs += 1
                 uncovered = self._uncovered_intervals(mac, s0, e0, cov, min_gap_sec=2)
                 if not uncovered:
-                    skipped += max(1, (e0 - s0 + slice_sec - 1) // slice_sec)
+                    sk = max(1, (e0 - s0 + slice_sec - 1) // slice_sec)
+                    skipped += sk
+                    cam_skip += sk
                     continue
                 for ga, gb in uncovered:
                     for a, b in self.split_slice(ga, gb, slice_sec):
                         if b - a < 1:
                             continue
                         pending.append((mac, a, b, nm))
+                        cam_new += 1
+            self._emit_progress(on_progress, {
+                "stage": "camera_done", "current": idx, "total": n_cloud,
+                "window_str": win_str, "camera": nm,
+                "label": f"已扫描 [{idx}/{n_cloud}] {nm}",
+                "detail": f"✓ [{idx}/{n_cloud}] {nm}：发现待抢救 {cam_new} 片，已覆盖 {cam_skip} 片",
+                "queued": len(pending), "skipped": skipped, "segments": segs,
+            })
 
         # 严格从最早（最先过期）开始抢救
         pending.sort(key=lambda j: (j[1], j[0]))
@@ -2732,16 +2837,23 @@ class CameraBackupManager:
                 queued += 1
         self._ensure_workers()
         self.log(
-            f"[backup] 紧急抢救最早 {days:g} 天（{_fmt(ws, '%m-%d %H:%M')} ~ {_fmt(we, '%m-%d %H:%M')}）："
+            f"[backup] 紧急抢救最早 {days:g} 天（{win_str}）："
             f"入队 {queued} 片（跳过已备份/已缓存 {skipped} 片）"
         )
-        return {
+        res = {
             "ok": True,
             "queued": queued,
             "skipped": skipped,
             "segments": segs,
-            "window_str": f"{_fmt(ws, '%m-%d %H:%M')} ~ {_fmt(we, '%m-%d %H:%M')}",
+            "window_str": win_str,
         }
+        self._emit_progress(on_progress, {
+            "stage": "done", "current": n_cloud, "total": max(1, n_cloud),
+            "window_str": win_str,
+            "label": f"紧急抢救扫描完成：新入队 {queued} 片，跳过已备份 {skipped} 片",
+            "queued": queued, "skipped": skipped, "segments": segs, "result": res,
+        })
+        return res
 
     def _is_beyond_retain(self, start_ts: int, margin_sec: int = 180) -> bool:
         """按云存储保留天数精确到秒判断：超过 retain_days（含边界缓冲秒）的录像绝不拉流。"""
@@ -2754,7 +2866,12 @@ class CameraBackupManager:
             return False
         return (a + ret_sec) <= (time.time() + max(0, int(margin_sec or 0)))
 
-    def backup_day(self, date_str: str, macs: Optional[list[str]] = None) -> dict:
+    def backup_day(
+        self,
+        date_str: str,
+        macs: Optional[list[str]] = None,
+        on_progress: Optional[Callable[[dict], None]] = None,
+    ) -> dict:
         if self.cfg.get("paused"):
             return {"ok": False, "msg": "已暂停备份，请先点击继续"}
         if not self.yk.logged_in():
@@ -2775,20 +2892,37 @@ class CameraBackupManager:
         only = set(macs or self.cfg.get("devices") or [])
         devs = self.yk.get_devices(force=True) or []
         self._refresh_name_disambig(devs)
+        cloud_devs = [
+            d for d in devs
+            if d.get("mac_id") and (not only or d.get("mac_id") in only) and d.get("cloud_status") == 1
+        ]
+        n_cloud = len(cloud_devs)
         slice_sec = max(60, int(self.cfg.get("slice_min", 30)) * 60)
         queued = skipped = segs = 0
         pending = []
-        for d in devs:
+        for idx, d in enumerate(cloud_devs, 1):
             mac = d.get("mac_id")
-            if not mac or (only and mac not in only) or d.get("cloud_status") != 1:
-                continue
             nm = self.device_name(mac, d)
+            self._emit_progress(on_progress, {
+                "stage": "camera", "current": idx - 1, "total": n_cloud,
+                "window_str": date_str, "camera": nm,
+                "label": f"正在扫描 {date_str} [{idx}/{n_cloud}] {nm}…",
+                "queued": len(pending), "skipped": skipped, "segments": segs,
+            })
             try:
                 chs = self.yk.get_playback_channels(mac, int(day0), int(day1)) or []
             except Exception as exc:
-                self.log(f"[backup] 整日备份 {nm} 查询失败: {str(exc)[:100]}")
+                err_short = str(exc)[:100]
+                self.log(f"[backup] 整日备份 {nm} 查询失败: {err_short}")
+                self._emit_progress(on_progress, {
+                    "stage": "camera_done", "current": idx, "total": n_cloud,
+                    "window_str": date_str, "camera": nm,
+                    "detail": f"✗ {date_str} [{idx}/{n_cloud}] {nm}：查询失败（{err_short}）",
+                    "queued": len(pending), "skipped": skipped, "segments": segs,
+                })
                 continue
             cov = {}
+            cam_new = cam_skip = 0
             for ch in chs:
                 try:
                     s0 = max(day0, int(ch["start_time"]))
@@ -2800,13 +2934,23 @@ class CameraBackupManager:
                 segs += 1
                 uncovered = self._uncovered_intervals(mac, s0, e0, cov, min_gap_sec=2)
                 if not uncovered:
-                    skipped += max(1, (e0 - s0 + slice_sec - 1) // slice_sec)
+                    sk = max(1, (e0 - s0 + slice_sec - 1) // slice_sec)
+                    skipped += sk
+                    cam_skip += sk
                     continue
                 for gap_a, gap_b in uncovered:
                     for a, b in self.split_slice(gap_a, gap_b, slice_sec):
                         if b - a < 1:
                             continue
                         pending.append((mac, a, b, nm))
+                        cam_new += 1
+            self._emit_progress(on_progress, {
+                "stage": "camera_done", "current": idx, "total": n_cloud,
+                "window_str": date_str, "camera": nm,
+                "label": f"已扫描 {date_str} [{idx}/{n_cloud}] {nm}",
+                "detail": f"✓ {date_str} [{idx}/{n_cloud}] {nm}：发现缺失 {cam_new} 片，已覆盖 {cam_skip} 片",
+                "queued": len(pending), "skipped": skipped, "segments": segs,
+            })
         # 默认始终按最早时间优先排队（离 72 小时过期最近的先抢救）
         if str(self.cfg.get("order_mode") or "time") == "camera":
             pending.sort(key=lambda j: (j[0], j[1]))
@@ -2817,7 +2961,14 @@ class CameraBackupManager:
                 queued += 1
         self._ensure_workers()
         self.log(f"[backup] 整日冷备份 {date_str}: {segs} 段录像, 入队 {queued} 片, 跳过已备份 {skipped} 片")
-        return {"ok": True, "date": date_str, "queued": queued, "skipped": skipped, "segments": segs}
+        res = {"ok": True, "date": date_str, "queued": queued, "skipped": skipped, "segments": segs}
+        self._emit_progress(on_progress, {
+            "stage": "done", "current": n_cloud, "total": max(1, n_cloud),
+            "window_str": date_str,
+            "label": f"整日备份 {date_str} 扫描完成：新入队 {queued} 片，跳过已备份 {skipped} 片",
+            "queued": queued, "skipped": skipped, "segments": segs, "result": res,
+        })
+        return res
 
     def _gap_days(self, scope: str = "yesterday") -> tuple[list[str], float, float]:
         cfg = self.cfg
@@ -2842,23 +2993,62 @@ class CameraBackupManager:
             days.append(last)
         return days, ws, we
 
-    def backup_gap(self, macs: Optional[list[str]] = None, scope: str = "yesterday") -> dict:
+    def backup_gap(
+        self,
+        macs: Optional[list[str]] = None,
+        scope: str = "yesterday",
+        on_progress: Optional[Callable[[dict], None]] = None,
+    ) -> dict:
         if self.cfg.get("paused"):
             return {"ok": False, "msg": "已暂停备份，请先点击继续"}
         if not self.resolve_target():
             return {"ok": False, "msg": "尚未登录移动云盘账号"}
         days, ws, we = self._gap_days(scope)
-        queued = skipped = 0
-        for ds in days:
+        win_str = f"{_fmt(ws, '%m-%d %H:%M')} ~ {_fmt(we, '%m-%d %H:%M')}"
+        queued = skipped = segs = 0
+        total_days = max(1, len(days))
+        self._emit_progress(on_progress, {
+            "stage": "init", "current": 0, "total": total_days, "window_str": win_str,
+            "label": f"准备查漏补缺：共 {len(days)} 天（{', '.join(days)}）…",
+        })
+        for d_idx, ds in enumerate(days, 1):
+            def _sub_cb(ev, _d_idx=d_idx, _ds=ds):
+                if ev.get("stage") == "done":
+                    return
+                sub_cur = int(ev.get("current") or 0)
+                sub_tot = max(1, int(ev.get("total") or 1))
+                overall = (_d_idx - 1) * 100 + int(sub_cur * 100 / sub_tot)
+                payload = dict(ev)
+                payload["current"] = overall
+                payload["total"] = total_days * 100
+                payload["window_str"] = win_str
+                payload["label"] = f"第 {_d_idx}/{total_days} 天 ({_ds}) · {ev.get('label') or ''}"
+                payload["queued"] = queued + int(ev.get("queued") or 0)
+                payload["skipped"] = skipped + int(ev.get("skipped") or 0)
+                payload["segments"] = segs + int(ev.get("segments") or 0)
+                self._emit_progress(on_progress, payload)
             try:
-                r = self.backup_day(ds, macs)
+                r = self.backup_day(ds, macs, on_progress=_sub_cb if on_progress else None)
                 if r.get("ok"):
                     queued += int(r.get("queued") or 0)
                     skipped += int(r.get("skipped") or 0)
+                    segs += int(r.get("segments") or 0)
             except Exception as exc:
                 self.log(f"[backup] 查漏补缺 {ds} 失败: {str(exc)[:100]}")
-        self.log(f"[backup] 查漏补缺 {_fmt(ws, '%m-%d %H:%M')} ~ {_fmt(we, '%m-%d %H:%M')}: 入队 {queued} 片, 跳过 {skipped} 片")
-        return {"ok": True, "queued": queued, "skipped": skipped, "days": days}
+                self._emit_progress(on_progress, {
+                    "stage": "day_error", "current": d_idx * 100, "total": total_days * 100,
+                    "window_str": win_str, "detail": f"✗ {ds} 扫描失败：{str(exc)[:100]}",
+                    "queued": queued, "skipped": skipped, "segments": segs,
+                })
+        self.log(f"[backup] 查漏补缺 {win_str}: 入队 {queued} 片, 跳过 {skipped} 片")
+        res = {"ok": True, "queued": queued, "skipped": skipped, "segments": segs, "days": days, "window_str": win_str}
+        self._emit_progress(on_progress, {
+            "stage": "done", "current": total_days * 100, "total": total_days * 100,
+            "window_str": win_str,
+            "label": f"查漏补缺完成：新入队 {queued} 片，跳过已备份 {skipped} 片",
+            "queued": queued, "skipped": skipped, "segments": segs, "result": res,
+        })
+        return res
 
     def redownload(self, key: str) -> dict:
         parts = str(key or "").split("|")
@@ -4194,12 +4384,33 @@ class CameraBackupManager:
         return recs
 
     @staticmethod
-    def _is_expired_archive_fail_record(rec: dict, cutoff: float) -> bool:
-        """仅判定超期且无有效本地文件的拉流失败记录（成功/up_fail/有效期内一律保护）。"""
+    def _is_stale_missing_local_up_fail(rec: dict) -> bool:
+        """判定本地缓存文件已被删除/丢失的失效 up_fail 僵尸记录（磁盘上仍有有效 MP4 时一律返回 False）。"""
+        if not isinstance(rec, dict):
+            return False
+        status = str(rec.get("status") or "").strip().lower()
+        if status != "up_fail":
+            return False
+        lp = str(rec.get("local_path") or rec.get("failed_path") or "").strip()
+        try:
+            if lp and os.path.isfile(lp):
+                return False
+        except Exception:
+            pass
+        err = str(rec.get("err") or "")
+        if "本地文件不存在" in err or "No such file" in err or "找不到指定的文件" in err:
+            return True
+        return False
+
+    @classmethod
+    def _is_expired_archive_fail_record(cls, rec: dict, cutoff: float) -> bool:
+        """判定可清理的归档失败记录：1) 超期且无本地文件的拉流失败；2) 本地缓存已删除的失效 up_fail。"""
         try:
             status = str((rec or {}).get("status") or "").strip().lower()
         except Exception:
             return False
+        if cls._is_stale_missing_local_up_fail(rec):
+            return True
         if status not in ("fail", "pull_fail"):
             return False
         try:
@@ -4282,7 +4493,7 @@ class CameraBackupManager:
         return removed
 
     def clear_expired_fail_records(self) -> dict:
-        """一键清理超过云存保留期且无本地缓存的旧拉流失败（state + archive_log 原子清理）。"""
+        """一键清理超过云存保留期且无本地缓存的旧拉流失败 + 本地缓存已被删除的失效 up_fail 僵尸记录。"""
         now = time.time()
         retain_days = max(1, int(self.cfg.get("retain_days", 3) or 3))
         cutoff = now - retain_days * 86400
@@ -4302,6 +4513,10 @@ class CameraBackupManager:
                     rec = {}
                 lp = str(rec.get("local_path") or rec.get("failed_path") or "").strip()
                 if lp and os.path.isfile(lp):
+                    continue
+                if self._is_stale_missing_local_up_fail(rec):
+                    fail.pop(k, None)
+                    state_removed += 1
                     continue
                 if str(rec.get("status") or "").strip().lower() == "up_fail":
                     continue
@@ -4736,10 +4951,15 @@ class CameraBackupManager:
                 "dingtalk_notified": False,
             }
 
-        # 4.5) 超 retain_days 且无本地缓存的旧拉流失败归类为 expired（up_fail 本地有 MP4 随时可重传，永不标过期）
+        # 4.5) 超 retain_days 且无本地缓存的旧拉流失败 + 本地缓存已被删除的僵尸 up_fail 统一归类为 expired（本地仍有 MP4 的 up_fail 永不过期）
         expire_cutoff = time.time() - max(1, int(self.cfg.get("retain_days", 3) or 3)) * 86400
         for key, rec in final.items():
-            if _norm_status(rec.get("status")) != "pull_fail":
+            st_cur = _norm_status(rec.get("status"))
+            if st_cur == "up_fail" and self._is_stale_missing_local_up_fail(rec):
+                rec["status"] = "expired"
+                rec["retry_hint"] = "本地缓存已删除，由后续扫描按整片自动补齐"
+                continue
+            if st_cur != "pull_fail":
                 continue
             lp = str(rec.get("local_path") or "").strip()
             if lp and os.path.isfile(lp):
@@ -4765,13 +4985,14 @@ class CameraBackupManager:
             slice_label = rec.get("slice") or (
                 f"{_fmt(start, '%H:%M')} → {_fmt(end, '%H:%M')}" if start else "-"
             )
-            retry_hint = ""
-            if status == "expired":
-                retry_hint = "已超过爱家云存保留期，云端录像已过期删除"
-            elif status in ("pull_fail", "up_fail"):
-                retry_hint = "点击「重传」可重新入队拉流/续传"
-            elif status == "pending":
-                retry_hint = "等待后台上传或续传"
+            retry_hint = str(rec.get("retry_hint") or "").strip()
+            if not retry_hint:
+                if status == "expired":
+                    retry_hint = "已超过爱家云存保留期，云端录像已过期删除"
+                elif status in ("pull_fail", "up_fail"):
+                    retry_hint = "点击「重传」可重新入队拉流/续传"
+                elif status == "pending":
+                    retry_hint = "等待后台上传或续传"
             records.append({
                 "ts": ts_v,
                 "time_str": _fmt(ts_v),
@@ -4923,6 +5144,10 @@ class CameraBackupManager:
                 if self._is_beyond_retain(a, margin_sec=60):
                     continue
                 rec = fail.pop(k, None) or {}
+                if isinstance(rec, dict) and self._is_stale_missing_local_up_fail(rec):
+                    # 本地缓存已被用户手动删除的失效 up_fail：清理记录、不再按旧小片边界重新拉流（交由扫描补漏按整片补齐）
+                    self._state_dirty = True
+                    continue
                 if isinstance(rec, dict):
                     rec.pop("fail_until", None)
                 jobs.append((parts[0], a, b, rec.get("name") or ""))
@@ -5041,7 +5266,12 @@ class CameraBackupManager:
             return None
         return day0 + a_rel, day0 + b_rel
 
-    def verify_cloud(self, force: bool = True, reconcile_recent_days: Optional[int] = None) -> dict:
+    def verify_cloud(
+        self,
+        force: bool = True,
+        reconcile_recent_days: Optional[int] = None,
+        on_progress: Optional[Callable[[dict], None]] = None,
+    ) -> dict:
         """云端双向对账：复查 done 文件真实存在性 + 反向认领云盘完整 MP4 入账并自动消除覆盖失败。"""
         target = self.resolve_target()
         if not target:
@@ -5049,6 +5279,10 @@ class CameraBackupManager:
                 "ok": 0, "missing": 0, "reconciled": 0, "cleared_fails": 0,
                 "ts": 0, "note": "未登录移动云盘",
             }
+        self._emit_progress(on_progress, {
+            "stage": "init", "current": 0, "total": 0,
+            "label": "正在汇总近期云盘目录列表…",
+        })
         client = target["client"]
         resolver = self.transfer.get_resolver(client)
         now = int(time.time())
@@ -5162,19 +5396,40 @@ class CameraBackupManager:
         listings: dict[str, list] = {}
         dir_failed: set[str] = set()
         folder_exists: dict[str, bool] = {}
-        for parent_dir in all_dirs:
+        tot_dirs = len(all_dirs)
+        for d_idx, parent_dir in enumerate(all_dirs, 1):
+            self._emit_progress(on_progress, {
+                "stage": "dir", "current": d_idx - 1, "total": max(1, tot_dirs),
+                "label": f"正在复查云盘目录 [{d_idx}/{tot_dirs}] {parent_dir}",
+            })
             try:
                 folder_id = resolver.resolve_folder(parent_dir, create=False)
                 if not folder_id:
                     listings[parent_dir] = []
                     folder_exists[parent_dir] = False
+                    self._emit_progress(on_progress, {
+                        "stage": "dir_done", "current": d_idx, "total": max(1, tot_dirs),
+                        "detail": f"· [{d_idx}/{tot_dirs}] {parent_dir}：云盘尚无该目录",
+                    })
                     continue
                 folder_exists[parent_dir] = True
                 its = resolver.list_dir(folder_id, force=force) or []
                 listings[parent_dir] = [it for it in its if isinstance(it, dict)]
+                mp4_cnt = sum(
+                    1 for it in listings[parent_dir]
+                    if it.get("type") != "folder" and str(it.get("name") or "").lower().endswith(".mp4")
+                )
+                self._emit_progress(on_progress, {
+                    "stage": "dir_done", "current": d_idx, "total": max(1, tot_dirs),
+                    "detail": f"✓ [{d_idx}/{tot_dirs}] {parent_dir}：扫描到 {mp4_cnt} 个 MP4",
+                })
             except Exception as exc:
                 dir_failed.add(parent_dir)
                 self.log(f"[backup] 云端复查目录失败 {parent_dir}: {type(exc).__name__}")
+                self._emit_progress(on_progress, {
+                    "stage": "dir_done", "current": d_idx, "total": max(1, tot_dirs),
+                    "detail": f"✗ [{d_idx}/{tot_dirs}] {parent_dir}：读取失败（{type(exc).__name__}）",
+                })
                 continue
 
         ok_n = missing_n = 0
@@ -5287,7 +5542,14 @@ class CameraBackupManager:
             f"[backup] 云端复查完成: 存在 {ok_n} 片, 缺失 {missing_n} 片, "
             f"云盘补录 {reconciled} 片, 自动消除失败 {cleared_fails} 条"
         )
-        return dict(self.cloud)
+        res_cloud = dict(self.cloud)
+        self._emit_progress(on_progress, {
+            "stage": "done", "current": max(1, tot_dirs), "total": max(1, tot_dirs),
+            "label": f"云端复查完成：存在 {ok_n} 片 · 缺失 {missing_n} 片 · 补录 {reconciled} 片 · 消错 {cleared_fails} 条",
+            "queued": reconciled, "skipped": ok_n, "segments": missing_n,
+            "result": res_cloud,
+        })
+        return res_cloud
 
     def cleanup_short_fragments_and_repull(
         self, max_minutes: int = 10, dry_run: bool = False, safety_margin_hours: float = 2.0

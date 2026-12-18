@@ -5192,6 +5192,175 @@ class CoreUnitTests(unittest.TestCase):
         m_scan.assert_called_once_with(force=True)
         mgr.stop()
 
+    def test_v108_stale_missing_local_up_fail_cleanup_and_silent_worker_drop(self):
+        """v1.0.8：手动删缓存遗留的 [UPLOAD] 本地文件不存在 up_fail 不混入失败待补、不被一键重传误拉碎片、可一键清理，且直传线程静默清断点不刷红错。"""
+        yk = _FakeYdkjClient()
+        mgr = camera_backup.CameraBackupManager(
+            data_dir=str(self.base / "bk_v108_stale"),
+            yk=yk,
+            transfer_engine=self.engine,
+            ffmpeg_getter=lambda: "fake_ffmpeg",
+            names_getter=lambda: {"M1": "门右"},
+            log_cb=lambda _m: None,
+        )
+        mgr.set_config({"retain_days": 3})
+        today = time.strftime("%Y-%m-%d")
+        d0, _ = mgr._day_range(today)
+        real_mp4 = self.base / "real_failed.mp4"
+        real_mp4.write_bytes(b"M" * 4096)
+        missing_mp4 = str(self.base / "deleted_pending_2055-2058.mp4")
+
+        # 1) 写入 1 条本地文件已被删除的 3 分钟僵尸 up_fail + 1 条磁盘上真实存在的有效 up_fail
+        mgr._append_log({
+            "ts": int(time.time()), "day": today, "mac": "M1", "name": "门右",
+            "start": d0 + 600, "end": d0 + 780, "slice": "00:10 → 00:13",
+            "bytes": 0, "status": "up_fail", "err": "[UPLOAD] 本地文件不存在: " + missing_mp4,
+            "local_path": missing_mp4,
+        })
+        mgr._append_log({
+            "ts": int(time.time()), "day": today, "mac": "M1", "name": "门右",
+            "start": d0 + 3600, "end": d0 + 5400, "slice": "01:00 → 01:30",
+            "bytes": 0, "status": "up_fail", "err": "网络超时",
+            "local_path": str(real_mp4),
+        })
+        with mgr.lock:
+            mgr.state["fail"][f"M1|{d0 + 600}|{d0 + 780}"] = {
+                "count": 1, "last": int(time.time()), "status": "up_fail",
+                "err": "[UPLOAD] 本地文件不存在", "local_path": missing_mp4, "name": "门右",
+            }
+            mgr.state["fail"][f"M1|{d0 + 3600}|{d0 + 5400}"] = {
+                "count": 1, "last": int(time.time()), "status": "up_fail",
+                "err": "网络超时", "local_path": str(real_mp4), "name": "门右",
+            }
+
+        rep = mgr.get_daily_upload_report(today)
+        by_s = {int(r["start"]): r for r in rep["records"]}
+        self.assertEqual(by_s[d0 + 600]["status"], "expired", "本地缓存已删除的僵尸 up_fail 应归灰为 expired，不混入红色失败待补")
+        self.assertIn("本地缓存已删除", by_s[d0 + 600]["retry_hint"])
+        self.assertEqual(by_s[d0 + 3600]["status"], "up_fail", "磁盘上真实存在的 failed_uploads MP4 必须保留 up_fail")
+        self.assertEqual(rep["kpi"]["failed"], 1)
+        self.assertEqual(rep["kpi"]["expired"], 1)
+
+        # 一键重传必须跳过并清理僵尸 up_fail，绝不重新拉流 3 分钟碎片
+        with mock.patch.object(mgr, "enqueue", return_value=True) as m_enq:
+            mgr.retry_failed_for_day(today)
+            enqueued_spans = [(c.args[1], c.args[2]) for c in m_enq.call_args_list]
+        self.assertNotIn((d0 + 600, d0 + 780), enqueued_spans, "僵尸 3 分钟 up_fail 绝不能被一键重传重新拉流")
+
+        # 重新放入 state["fail"] 测试 clear_expired_fail_records 精确清除僵尸、保护真 MP4
+        with mgr.lock:
+            mgr.state["fail"][f"M1|{d0 + 600}|{d0 + 780}"] = {
+                "count": 1, "last": int(time.time()), "status": "up_fail",
+                "err": "[UPLOAD] 本地文件不存在", "local_path": missing_mp4, "name": "门右",
+            }
+            mgr.state["fail"][f"M1|{d0 + 3600}|{d0 + 5400}"] = {
+                "count": 1, "last": int(time.time()), "status": "up_fail",
+                "err": "网络超时", "local_path": str(real_mp4), "name": "门右",
+            }
+        cr = mgr.clear_expired_fail_records()
+        self.assertEqual(cr["state_removed"], 1)
+        self.assertGreaterEqual(cr["log_removed"], 1)
+        self.assertNotIn(f"M1|{d0 + 600}|{d0 + 780}", mgr.state["fail"])
+        self.assertIn(f"M1|{d0 + 3600}|{d0 + 5400}", mgr.state["fail"])
+
+        # 2) DirectTransferEngine 遇到已被手动删除的 backup 本地缓存：静默清理断点，不触发 on_backup_upload_failed，不入无限重试
+        fail_cb_hits = []
+        self.engine.on_backup_upload_failed = lambda bm, err, lp="": fail_cb_hits.append((bm, err, lp))
+        ghost = Path(self.engine.staging_dir) / "ghost_backup_2055-2058.mp4"
+        ghost.write_bytes(b"G" * 2048)
+        # 模拟用户手动删掉本地缓存后入队/恢复
+        ghost.unlink()
+        tid = self.engine.enqueue_staged_backup(
+            staged_path=str(ghost),
+            cloud_dir_path="/摄像头回放/门右/2026-12-16",
+            cloud_name="2055-2058.mp4",
+            account="acc1",
+            backup_meta={"mac": "M1", "name": "门右", "start": d0 + 600, "end": d0 + 780, "day": today},
+        )
+        deadline = time.time() + 5.0
+        row_state = ""
+        while time.time() < deadline:
+            rows = [r for r in self.engine.board.snapshot(scope="backup") if r["id"] == tid]
+            if rows and rows[0]["state"] == "cancelled":
+                row_state = "cancelled"
+                break
+            time.sleep(0.05)
+        self.assertEqual(row_state, "cancelled", "本地缓存已删除的监控上传任务应静默取消")
+        self.assertEqual(len(fail_cb_hits), 0, "本地缓存已删绝不能刷屏回调 on_backup_upload_failed")
+        with self.engine._jobs_lock:
+            retry_tids = [rj.get("tid") for _, rj in self.engine._retry_backup_jobs]
+        self.assertNotIn(tid, retry_tids, "本地缓存已删绝不能进入无限退避重试队列")
+        mgr.stop()
+
+    def test_v108_scan_and_verify_progress_callback_and_dialog_offscreen(self):
+        """v1.0.8：scan_once/verify_cloud 逐台/逐目录上报实时进度；ScanProgressDialog 离屏正常渲染与安全关闭。"""
+        yk = _FakeYdkjClient()
+        mac1, mac2 = "MAC_P1", "MAC_P2"
+        now = int(time.time())
+        yk.get_devices = lambda force=True: [
+            {"mac_id": mac1, "mac_name": "正大门", "cloud_status": 1},
+            {"mac_id": mac2, "mac_name": "门右", "cloud_status": 1},
+        ]
+        yk.get_playback_channels = lambda mac, s, e: [
+            {"start_time": now - 7200, "end_time": now - 5400}
+        ]
+        mgr = camera_backup.CameraBackupManager(
+            data_dir=str(self.base / "bk_v108_prog"),
+            yk=yk,
+            transfer_engine=self.engine,
+            ffmpeg_getter=lambda: "fake_ffmpeg",
+            names_getter=lambda: {mac1: "正大门", mac2: "门右"},
+            log_cb=lambda _m: None,
+        )
+        mgr.set_config({"retain_days": 3, "min_free_gb": 1, "slice_min": 30})
+        events = []
+        with mock.patch.object(mgr, "resolve_target", return_value={"account": "acc1", "client": self.client, "cloud_root": "/摄像头回放"}), \
+             mock.patch.object(mgr, "_ensure_workers"):
+            res = mgr.scan_once(force=True, on_progress=events.append)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["devices_cloud"], 2)
+        stages = [e.get("stage") for e in events]
+        self.assertIn("init", stages)
+        self.assertIn("camera", stages)
+        self.assertIn("camera_done", stages)
+        self.assertEqual(stages[-1], "done")
+        cam_done_details = [e.get("detail", "") for e in events if e.get("stage") == "camera_done"]
+        self.assertEqual(len(cam_done_details), 2)
+        self.assertTrue(any("正大门" in d for d in cam_done_details))
+        self.assertTrue(any("门右" in d for d in cam_done_details))
+
+        # 离屏验证 ScanProgressDialog
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+        import app as app_mod
+
+        qapp = QApplication.instance() or QApplication([])
+        dlg = app_mod.ScanProgressDialog(None, title="扫描补漏 / 查漏补缺")
+        dlg.show()
+        for ev in events:
+            dlg._apply_progress(ev)
+        dlg._apply_finished(True, "扫描完成：共 2 台", (2, 0, 2))
+        qapp.processEvents()
+        self.assertEqual(dlg.pbar.value(), 100)
+        self.assertEqual(dlg.btn_close.text(), "完成")
+        self.assertIn("正大门", dlg.txt_detail.toPlainText())
+        self.assertIn("门右", dlg.txt_detail.toPlainText())
+        dlg.close()
+        # 关闭后再次 post_progress / post_finished 必须静默安全无异常
+        dlg.post_progress({"label": "after_close"})
+        dlg.post_finished(True, "after_close")
+        qapp.processEvents()
+        mgr.stop()
+        # 若单跑此用例触发了 app 首次 import 创建 app.log 句柄，及时释放以便 tmp.cleanup()
+        import logging as _logging
+        for _h in list(_logging.getLogger().handlers):
+            if isinstance(_h, _logging.FileHandler) and str(self.base) in str(getattr(_h, "baseFilename", "")):
+                _logging.getLogger().removeHandler(_h)
+                try:
+                    _h.close()
+                except Exception:
+                    pass
+
 
 if __name__ == "__main__":
     unittest.main()
