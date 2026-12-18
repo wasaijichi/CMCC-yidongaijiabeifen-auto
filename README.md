@@ -1,10 +1,17 @@
-# 移动爱家监控备份助手 v1.0.5
+# 移动爱家监控备份助手 v1.0.6
 
-> 开源项目主页：[https://github.com/wasaijichi/CMCC-yidongaijiabeifen-auto](https://github.com/wasaijichi/CMCC-yidongaijiabeifen-auto) · 作者：**Wasaijichi** · [下载最新 v1.0.5 绿色单文件版](https://github.com/wasaijichi/CMCC-yidongaijiabeifen-auto/releases/tag/v1.0.5)
+> 开源项目主页：[https://github.com/wasaijichi/CMCC-yidongaijiabeifen-auto](https://github.com/wasaijichi/CMCC-yidongaijiabeifen-auto) · 作者：**Wasaijichi** · [下载最新 v1.0.6 绿色单文件版](https://github.com/wasaijichi/CMCC-yidongaijiabeifen-auto/releases/tag/v1.0.6)
 
 基于 **PySide6 (Qt 6) Apple macOS Sequoia 极简美学与 2× HiDPI SF Symbols 矢量图标** 打造的全新一体化 Windows 桌面软件：将 **中国移动云盘直传上传/下载** 与 **移动爱家摄像头云回放自动备份** 深度融合，全程走移动云盘个人直传通道（**无需挂载本地磁盘、无需 WinFsp**），针对 **移动云电脑（8H16G / 100Mbps 对等宽带）7×24 小时无人值守挂机** 专项优化，全部默认缓存与配置严格保存在 **软件当前目录 `data\`** 下，开箱即用。
 
 ---
+
+## v1.0.6 关键修复（Python 直连 HLS 引擎根治云电脑 8 路拉流/测码率失败）
+
+- **彻底根治云电脑 `*.hyregion.zjcloud.com:9443` 节点拉流与测码率失败**：定位到 FFmpeg 9.0.2（GnuTLS）`hls.c` 不会将 `-tls_verify 0` 透传至 `.ts` 子切片连接，导致精简版云电脑因缺少 `WoTrus RSA OV SSL CA 2` 新根证书在 0.3 秒即报 `I/O error`（卡死 `2/10` 且 8 台摄像头无法拉流备份）。新版将全部 `.m3u8` 播放列表与 `.ts` 子切片切换为 **Python 直连 HLS 分片拉取引擎**（强制直连无视系统死代理 + 优先使用 EXE 内置 `certifi` 根证书库 + `SSLError` 自动兜底 `verify=False` + 单片 3 次指数退避重试绝不静默丢片），再交由本地零网络 FFmpeg 无损封装；同步升级 `tmp_usage()` 与 `cleanup_tmp()` 递归统计并回收崩溃遗留 `_hls_*` 孤儿目录。
+- **彻底消除「样本过小」误报**：仅当 FFmpeg 正常退出（`rc == 0`）且输出确实 `< 32 KB` / `< 2s` 时才标 `样本过小`；任何非 0 退出或网络失败均按脱敏原因精确透出（`HTTP 403` / `TLS握手失败` / `拉流超时` / `连接失败` / `FFmpeg封装失败`）。
+- **统一 Tab 1 与 Tab 2 码率口径与交互细节**：`_bitrate_estimate()` 与 `estimate_day()` 优先保留实测/昼夜加权校准结果，不再被单一夜间历史反向拉低；Tab 2「备注」列保留码率来源，表头「录像段数」增加悬停说明。
+- **自动化回归测试扩充至 60 项（60 / 60 全绿）**，并通过 10 台真实摄像头（含全部 8 台 `zjcloud` 节点）实机端到端验收。
 
 ## v1.0.5 精准升级（双时段 40 秒码率实测 & 三按钮全联动）
 

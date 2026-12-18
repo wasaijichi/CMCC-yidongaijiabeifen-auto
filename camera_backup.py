@@ -26,8 +26,17 @@ import subprocess
 import threading
 import time
 import urllib.request
+import warnings
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Callable, Optional
+from urllib.parse import urljoin, urlsplit
+
+import requests
+
+try:
+    import certifi  # type: ignore
+except Exception:  # pragma: no cover - certifi 随 requests 安装，缺失时回退系统默认 CA
+    certifi = None
 
 from direct_transfer import (
     DirectTransferEngine,
@@ -461,6 +470,7 @@ class CameraBackupManager:
         self._worker_stop: set[int] = set()
         self._procs_lock = threading.Lock()
         self._active_procs: set = set()
+        self._active_hls_dirs: set[str] = set()
 
         self.scanning = False
         self.last_scan = 0.0
@@ -470,6 +480,9 @@ class CameraBackupManager:
         self._last_save = 0.0
         self.devices_seen = {"total": 0, "cloud": 0, "ts": 0}
         self._probed_per_bps: dict[str, float] = {}
+        self._probed_per_src: dict[str, str] = {}
+        self._probed_avg_bps: float = 0.0
+        self._probed_bitrate_source: str = ""
         self.speed = {
             "ts": 0,
             "running": False,
@@ -1687,16 +1700,30 @@ class CameraBackupManager:
             d[0] += n
             d[1] += b - a
         per_bps = {m: (v[0] / float(v[1])) for m, v in per.items() if v[1] > 0}
-        probed = dict(getattr(self, "_probed_per_bps", {}) or {})
-        if tot_s >= 600 and tot_b > 0:
-            if probed:
-                merged = dict(probed)
-                merged.update(per_bps)
-                return tot_b / float(tot_s), merged, "历史归档实测码率"
-            return tot_b / float(tot_s), per_bps, "历史归档实测码率"
+        probed = {
+            str(m): float(v)
+            for m, v in (getattr(self, "_probed_per_bps", {}) or {}).items()
+            if v and float(v) > 0
+        }
+        # 只要已执行过 probe_cameras_and_bitrate（含昼夜校准/双时段采样），
+        # 以 _probed_per_bps 为主口径，绝不让 state["done"] 中仅夜间切片历史反向覆盖。
         if probed:
-            avg = sum(probed.values()) / float(len(probed))
-            return avg, probed, "逐台云回放实测"
+            avg = float(getattr(self, "_probed_avg_bps", 0.0) or 0.0)
+            if avg <= 0:
+                avg = sum(probed.values()) / float(len(probed))
+            src = str(getattr(self, "_probed_bitrate_source", "") or "").strip()
+            if not src:
+                srcs = [str(v) for v in (getattr(self, "_probed_per_src", {}) or {}).values() if v]
+                if any("昼夜加权" in s for s in srcs):
+                    src = "逐台实测（昼夜加权实测 + 爱家云回放实测）"
+                elif srcs:
+                    uniq = list(dict.fromkeys(srcs))
+                    src = "逐台实测（" + " / ".join(uniq)[:80] + "）"
+                else:
+                    src = "逐台云回放实测"
+            return avg, dict(probed), src
+        if tot_s >= 600 and tot_b > 0:
+            return tot_b / float(tot_s), per_bps, "历史归档实测码率"
         # 默认按 1080P/2K 实测均值 0.45 GB/h (~134 KB/s)
         return 0.45 * (1 << 30) / 3600.0, per_bps, "默认常规估算(0.45 GB/h)"
 
@@ -1841,6 +1868,25 @@ class CameraBackupManager:
                     continue
         return (val / 1e6) if val > 0 else 0.0
 
+    @staticmethod
+    def _classify_ffmpeg_rc_error(err_text: str) -> str:
+        """rc != 0 时按脱敏 stderr 精确分类，严禁把失败误归为"样本过小"。"""
+        s = sanitize_log_text(str(err_text or ""))
+        low = s.lower()
+        if "timed out" in low or "timeout" in low or "超时" in s:
+            return "拉流超时"
+        if any(k in low for k in ("tls", "ssl", "certificate", "gnutls", "handshake")) or "证书" in s:
+            return "TLS证书错误"
+        m = re.search(r"HTTP\s*(?:error\s*)?(\d{3})", s, re.I)
+        if m:
+            return f"HTTP {m.group(1)}"
+        for code in ("401", "403", "404", "429", "500", "502", "503", "504"):
+            if re.search(rf"(?<!\d){code}(?!\d)", s):
+                return f"HTTP {code}"
+        if any(k in low for k in ("connection", "refused", "reset", "i/o error", "network", "unreachable")):
+            return "连接失败"
+        return "FFmpeg封装失败"
+
     def _pull_sample_clip(self, mac: str, win_start: int, win_end: int,
                           clip_secs: int) -> tuple[float, float, str]:
         """单点采样：避开窗口末尾 10 秒申请 clip+25 秒播放列表，FFmpeg -t 精准截取；失败更早中点重试 1 次。"""
@@ -1876,6 +1922,7 @@ class CameraBackupManager:
                 self.tmp_dir,
                 f"_bitrate_probe_{_safe_name(mac, 'cam')}_{time.time_ns()}_{attempt}.ts",
             )
+            hls_dir = None
             try:
                 try:
                     pb = self.yk.create_playback(mac, int(req_start) * 1000, int(req_end) * 1000)
@@ -1889,26 +1936,53 @@ class CameraBackupManager:
                 if not url:
                     last_reason = "回放接口失败"
                     continue
-                cmd = [
-                    ff, "-hide_banner", "-loglevel", "error",
-                    "-threads", "2",
-                    "-analyzeduration", "3000000",
-                    "-probesize", "3000000",
-                    "-reconnect", "1",
-                    "-reconnect_streamed", "1",
-                    "-reconnect_delay_max", "5",
-                    "-rw_timeout", "25000000",
-                    "-progress", "pipe:1",
-                    "-nostats",
-                    *self._ffmpeg_hls_input_args(url),
-                    "-user_agent", UA, "-referer", "https://video.komect.com/",
-                    "-i", url,
-                    "-map", "0:v:0", "-map", "0:a:0?",
-                    "-c", "copy", "-t", str(clip_eff),
-                    "-avoid_negative_ts", "make_zero",
-                    "-threads", "2",
-                    "-f", "mpegts", "-y", sample_ts,
-                ]
+                if self._is_hls_url(url):
+                    hls_dir = os.path.join(
+                        self.tmp_dir,
+                        f"_hls_probe_{_safe_name(mac, 'cam')}_{time.time_ns()}_{attempt}",
+                    )
+                    try:
+                        local_m3u8, _fetched_secs, _fetched_bytes = self._fetch_hls_to_local(
+                            url, hls_dir, max_seconds=float(clip_eff), timeout=20.0
+                        )
+                    except Exception as exc:
+                        last_reason = self._hls_reason_from_exc(exc)
+                        self.log(sanitize_log_text(
+                            f"[backup] HLS拉流失败 {mac}: {last_reason}"
+                        ))
+                        self._hls_cleanup_dir(hls_dir)
+                        hls_dir = None
+                        continue
+                    cmd = [
+                        ff, "-hide_banner", "-loglevel", "error", "-threads", "2",
+                        "-allowed_extensions", "ALL", "-extension_picky", "0",
+                        "-progress", "pipe:1", "-nostats",
+                        "-i", local_m3u8, "-map", "0:v:0", "-map", "0:a:0?",
+                        "-c", "copy", "-t", str(clip_eff),
+                        "-avoid_negative_ts", "make_zero", "-threads", "2",
+                        "-f", "mpegts", "-y", sample_ts,
+                    ]
+                else:
+                    cmd = [
+                        ff, "-hide_banner", "-loglevel", "error",
+                        "-threads", "2",
+                        "-analyzeduration", "3000000",
+                        "-probesize", "3000000",
+                        "-reconnect", "1",
+                        "-reconnect_streamed", "1",
+                        "-reconnect_delay_max", "5",
+                        "-rw_timeout", "25000000",
+                        "-progress", "pipe:1",
+                        "-nostats",
+                        *self._ffmpeg_hls_input_args(url),
+                        "-user_agent", UA, "-referer", "https://video.komect.com/",
+                        "-i", url,
+                        "-map", "0:v:0", "-map", "0:a:0?",
+                        "-c", "copy", "-t", str(clip_eff),
+                        "-avoid_negative_ts", "make_zero",
+                        "-threads", "2",
+                        "-f", "mpegts", "-y", sample_ts,
+                    ]
                 try:
                     rc, out, err = self._run_subprocess(
                         cmd,
@@ -1929,17 +2003,18 @@ class CameraBackupManager:
                     rc = -1
                 sz = os.path.getsize(sample_ts) if os.path.isfile(sample_ts) else 0
                 if rc != 0:
-                    err_txt = ""
                     try:
-                        err_txt = (err or b"").decode("utf-8", "replace").lower() if isinstance(err, (bytes, bytearray)) else str(err or "").lower()
+                        err_raw = (
+                            (err or b"").decode("utf-8", "replace")
+                            if isinstance(err, (bytes, bytearray)) else str(err or "")
+                        )
                     except Exception:
-                        err_txt = ""
-                    if "timeout" in err_txt or "timed out" in err_txt:
-                        last_reason = "拉流超时"
-                    elif sz < 32 * 1024:
-                        last_reason = "样本过小"
-                    else:
-                        last_reason = "拉流失败"
+                        err_raw = str(err or "")
+                    err_summary = sanitize_log_text(self._format_ffmpeg_error(err_raw.splitlines()))[:400]
+                    last_reason = self._classify_ffmpeg_rc_error(err_raw)
+                    self.log(sanitize_log_text(
+                        f"[backup] ffmpeg采样失败 {mac} (rc={rc}, reason={last_reason}): {err_summary}"
+                    ))
                     continue
                 if sz < 32 * 1024:
                     last_reason = "样本过小"
@@ -1959,6 +2034,8 @@ class CameraBackupManager:
                     continue
                 return float(sz), float(dur), ""
             finally:
+                if hls_dir:
+                    self._hls_cleanup_dir(hls_dir)
                 if os.path.exists(sample_ts):
                     try:
                         os.remove(sample_ts)
@@ -2302,6 +2379,20 @@ class CameraBackupManager:
             src_label = "逐台实测（部分回退估算）"
         else:
             src_label = "默认常规估算(0.45 GB/h)"
+        # Tab1/Tab2 统一口径：保存每台来源、成功实测均值与总体来源
+        self._probed_per_src = {
+            str(x.get("mac") or ""): str(x.get("source") or "")
+            for x in per_camera if x.get("mac")
+        }
+        calibrated_success = [
+            float(x.get("bps") or 0.0) for x in per_camera
+            if float(x.get("bps") or 0.0) > 0
+            and not str(x.get("source") or "").startswith(("回退均值", "默认估算"))
+        ]
+        self._probed_avg_bps = (
+            sum(calibrated_success) / float(len(calibrated_success))
+        ) if calibrated_success else 0.0
+        self._probed_bitrate_source = src_label
         avg_bps = avg_gbh * (1 << 30) / 3600.0
         return {
             "ok": True,
@@ -2335,10 +2426,12 @@ class CameraBackupManager:
             if not mac or (only and mac not in only) or d.get("cloud_status") != 1:
                 continue
             nm = self.device_name(mac, d)
+            row_src = str((getattr(self, "_probed_per_src", {}) or {}).get(mac) or src_label)
             try:
                 chs = self.yk.get_playback_channels(mac, int(day0), int(day1)) or []
             except Exception as exc:
-                rows.append({"mac": mac, "name": nm, "error": str(exc)[:80]})
+                rows.append({"mac": mac, "name": nm, "error": str(exc)[:80],
+                             "bitrate_source": row_src})
                 continue
             dur = nslice = nmiss = miss_dur = 0
             cov: dict = {}
@@ -2376,6 +2469,7 @@ class CameraBackupManager:
                     "missing_slices": nmiss,
                     "missing_bytes": mbytes,
                     "missing_gb": round(mbytes / float(1 << 30), 2),
+                    "bitrate_source": row_src,
                 }
             )
             tot_dur += dur
@@ -2793,6 +2887,446 @@ class CameraBackupManager:
         picked = key_lines[-4:] if key_lines else cleaned[-4:]
         return " | ".join(picked)[:300]
 
+    # ---------------- Python 直连 HLS 引擎（绕开 FFmpeg GnuTLS 子切片证书局限） ----------------
+
+    @staticmethod
+    def _is_hls_url(url: str) -> bool:
+        try:
+            u = urlsplit(str(url or "").strip())
+            return u.scheme.lower() in ("http", "https") and ".m3u8" in (u.path or "").lower()
+        except Exception:
+            return False
+
+    @staticmethod
+    def _hls_url_host(url: str) -> str:
+        try:
+            return urlsplit(str(url or "")).hostname or "unknown"
+        except Exception:
+            return "unknown"
+
+    @staticmethod
+    def _hls_default_verify():
+        try:
+            if certifi is not None:
+                return certifi.where()
+        except Exception:
+            pass
+        return True
+
+    @staticmethod
+    def _hls_reason_from_exc(exc) -> str:
+        """把 HLS/网络异常收敛为脱敏中文原因（不含任何签名参数）。"""
+        if isinstance(exc, RuntimeError):
+            s = str(exc)
+        else:
+            s = str(exc or type(exc).__name__)
+        s = sanitize_log_text(s)
+        m = re.search(r"HTTP\s*(\d{3})", s, re.I)
+        if m:
+            return f"HTTP {m.group(1)}"
+        low = s.lower()
+        if "tls" in low or "ssl" in low or "证书" in s or "握手" in s:
+            return "TLS握手失败"
+        if "超时" in s or "timeout" in low or "timed out" in low:
+            return "拉流超时"
+        if "空列表" in s:
+            return "HLS空列表"
+        if "连接" in s or "refused" in low or "reset" in low or "connection" in low:
+            return "连接失败"
+        return s[:60] or "连接失败"
+
+    def _hls_cleanup_dir(self, work_dir: str):
+        if not work_dir:
+            return
+        try:
+            shutil.rmtree(work_dir, ignore_errors=True)
+        except Exception:
+            pass
+        try:
+            with self.lock:
+                self._active_hls_dirs.discard(os.path.abspath(work_dir))
+        except Exception:
+            pass
+
+    def _hls_http_get(self, url: str, timeout: float = 20.0, session=None, headers=None,
+                      verify_state=None, sink_path: Optional[str] = None,
+                      on_chunk: Optional[Callable[[int], None]] = None,
+                      check_abort: Optional[Callable[[], None]] = None):
+        """独立 Session 直连 HTTPS GET：certifi 优先校验，SSLError 自动降级 verify=False 重试并脱敏日志。"""
+        own_session = session is None
+        sess = session
+        if sess is None:
+            sess = requests.Session()
+        try:
+            sess.trust_env = False
+        except Exception:
+            pass
+        if verify_state is None:
+            verify_state = {"verify": self._hls_default_verify(), "downgraded": False}
+        req_headers = {"User-Agent": UA, "Referer": "https://video.komect.com/"}
+        if headers:
+            req_headers.update(headers)
+        resp = None
+        fp = None
+        try:
+            for _attempt in (0, 1):
+                verify = verify_state.get("verify", self._hls_default_verify())
+                if verify_state.get("downgraded"):
+                    verify = False
+                try:
+                    if verify is False:
+                        with warnings.catch_warnings():
+                            warnings.simplefilter("ignore")
+                            resp = sess.get(url, headers=req_headers, timeout=timeout,
+                                            verify=False, stream=True)
+                    else:
+                        resp = sess.get(url, headers=req_headers, timeout=timeout,
+                                        verify=verify, stream=True)
+                    break
+                except requests.exceptions.SSLError:
+                    if verify is not False:
+                        verify_state["verify"] = False
+                        verify_state["downgraded"] = True
+                        host = self._hls_url_host(url)
+                        self.log(sanitize_log_text(
+                            f"[backup] HLS TLS证书校验失败({host})，已切换 verify=False 重试"
+                        ))
+                        continue
+                    raise RuntimeError("TLS握手失败")
+                except requests.exceptions.Timeout:
+                    raise RuntimeError("拉流超时")
+                except requests.exceptions.RequestException as exc:
+                    txt = str(exc).lower()
+                    if any(k in txt for k in ("certificate", "ssl", "tls", "handshake")):
+                        if verify is not False:
+                            verify_state["verify"] = False
+                            verify_state["downgraded"] = True
+                            host = self._hls_url_host(url)
+                            self.log(sanitize_log_text(
+                                f"[backup] HLS TLS证书校验失败({host})，已切换 verify=False 重试"
+                            ))
+                            continue
+                        raise RuntimeError("TLS握手失败")
+                    if "timed out" in txt or "timeout" in txt:
+                        raise RuntimeError("拉流超时")
+                    raise RuntimeError("连接失败")
+            if resp is None:
+                raise RuntimeError("连接失败")
+            status = int(getattr(resp, "status_code", getattr(resp, "status", 200)) or 200)
+            if status >= 400:
+                raise RuntimeError(f"HTTP {status}")
+            collected = bytearray() if sink_path is None else None
+            total_written = 0
+            if sink_path:
+                fp = open(sink_path, "wb")
+
+            def _consume(chunk):
+                nonlocal total_written
+                if not chunk:
+                    return
+                if check_abort is not None:
+                    check_abort()
+                if fp is not None:
+                    fp.write(chunk)
+                else:
+                    collected.extend(chunk)
+                total_written += len(chunk)
+                if on_chunk is not None:
+                    on_chunk(len(chunk))
+
+            def _consume_chunk(chunk):
+                if not chunk:
+                    return
+                if len(chunk) <= 65536:
+                    _consume(chunk)
+                    return
+                for off in range(0, len(chunk), 65536):
+                    _consume(chunk[off:off + 65536])
+
+            if hasattr(resp, "iter_content"):
+                try:
+                    it = resp.iter_content(chunk_size=65536)
+                except TypeError:
+                    it = resp.iter_content(65536)
+                for chunk in it:
+                    _consume_chunk(chunk)
+            else:
+                data = getattr(resp, "content", b"") or b""
+                if isinstance(data, str):
+                    data = data.encode("utf-8")
+                for i in range(0, len(data), 65536):
+                    _consume_chunk(data[i:i + 65536])
+            if check_abort is not None:
+                check_abort()
+            if sink_path is not None:
+                try:
+                    if fp is not None:
+                        fp.flush()
+                except Exception:
+                    pass
+                return int(total_written)
+            return bytes(collected or b"")
+        finally:
+            if fp is not None:
+                try:
+                    fp.close()
+                except Exception:
+                    pass
+            if resp is not None:
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+            if own_session:
+                try:
+                    sess.close()
+                except Exception:
+                    pass
+
+    def _fetch_hls_to_local(self, url: str, work_dir: str, max_seconds: float = 0.0,
+                            timeout: float = 20.0, on_bytes=None, on_progress=None,
+                            check_abort=None, headers=None, session=None) -> tuple[str, float, int]:
+        """Python 直连下载未加密/标准 HLS 到本地 work_dir，返回 (local.m3u8, 已取 EXTINF 秒数, 字节数)。"""
+        work_abs = os.path.abspath(str(work_dir))
+        os.makedirs(work_abs, exist_ok=True)
+        with self.lock:
+            self._active_hls_dirs.add(work_abs)
+        ok = False
+        own_session = session is None
+        sess = session
+        try:
+            if sess is None:
+                sess = requests.Session()
+            try:
+                sess.trust_env = False
+            except Exception:
+                pass
+            verify_state = {"verify": self._hls_default_verify(), "downgraded": False}
+            base_url = url
+
+            def _get_text(u: str) -> str:
+                data = self._hls_http_get(
+                    u, timeout=timeout, session=sess, headers=headers,
+                    verify_state=verify_state, check_abort=check_abort,
+                )
+                if isinstance(data, (bytes, bytearray)):
+                    return bytes(data).decode("utf-8", "replace")
+                return str(data or "")
+
+            text = _get_text(base_url)
+            if "#EXT-X-STREAM-INF" in text.upper():
+                variant = None
+                lines = text.splitlines()
+                for i, raw in enumerate(lines):
+                    if raw.strip().upper().startswith("#EXT-X-STREAM-INF"):
+                        for nxt in lines[i + 1:]:
+                            ns = nxt.strip()
+                            if not ns:
+                                continue
+                            if ns.startswith("#"):
+                                break
+                            variant = ns
+                            break
+                        if variant:
+                            break
+                if not variant:
+                    raise RuntimeError("HLS空列表")
+                base_url = urljoin(base_url, variant)
+                text = _get_text(base_url)
+
+            # 解析媒体播放列表（保留 EXTINF / DISCONTINUITY / KEY）
+            segments = []
+            pending_disc = False
+            current_key = None
+            last_extinf = None
+            last_dur = 0.0
+            for raw in text.splitlines():
+                line = raw.strip()
+                if not line:
+                    continue
+                up = line.upper()
+                if up.startswith("#EXT-X-KEY"):
+                    current_key = line
+                    continue
+                if up.startswith("#EXT-X-DISCONTINUITY"):
+                    pending_disc = True
+                    continue
+                if up.startswith("#EXTINF:"):
+                    last_extinf = line
+                    try:
+                        dur_txt = line.split(":", 1)[1].split(",", 1)[0].strip()
+                        last_dur = float(dur_txt)
+                    except Exception:
+                        last_dur = 0.0
+                    continue
+                if line.startswith("#"):
+                    continue
+                seg_url = urljoin(base_url, line)
+                segments.append({
+                    "url": seg_url,
+                    "extinf": last_extinf or "#EXTINF:0,",
+                    "dur": float(last_dur or 0.0),
+                    "discontinuity": bool(pending_disc),
+                    "key": current_key,
+                })
+                pending_disc = False
+                last_extinf = None
+                last_dur = 0.0
+            if not segments:
+                raise RuntimeError("HLS空列表")
+
+            max_sec = 0.0
+            try:
+                max_sec = float(max_seconds or 0.0)
+            except (TypeError, ValueError):
+                max_sec = 0.0
+            if max_sec > 0:
+                target = max_sec + 2.0
+                selected = []
+                acc = 0.0
+                for seg in segments:
+                    selected.append(seg)
+                    acc += max(0.0, float(seg.get("dur") or 0.0))
+                    if acc >= target:
+                        break
+                if not selected:
+                    selected = segments[:1]
+            else:
+                selected = list(segments)
+
+            # 改写并下载 KEY（如果有）
+            key_cache: dict[str, str] = {}
+
+            def _rewrite_key_line(key_line: str) -> str:
+                if not key_line:
+                    return key_line
+                m = re.search(r'URI="([^"]*)"', key_line)
+                if not m:
+                    return key_line
+                uri = m.group(1).strip()
+                if not uri or uri.lower().startswith("data:"):
+                    return key_line
+                kurl = urljoin(base_url, uri)
+                local_name = key_cache.get(kurl)
+                if not local_name:
+                    local_name = f"key_{len(key_cache)}.key"
+                    kdata = self._hls_http_get(
+                        kurl, timeout=timeout, session=sess, headers=headers,
+                        verify_state=verify_state, check_abort=check_abort,
+                    )
+                    if not isinstance(kdata, (bytes, bytearray)):
+                        kdata = str(kdata or "").encode("utf-8")
+                    with open(os.path.join(work_abs, local_name), "wb") as kf:
+                        kf.write(bytes(kdata))
+                    key_cache[kurl] = local_name
+                return re.sub(r'URI="[^"]*"', f'URI="{local_name}"', key_line, count=1)
+
+            total_selected_dur = sum(max(0.0, float(s.get("dur") or 0.0)) for s in selected)
+            total_bytes = 0
+            done_dur = 0.0
+            for idx, seg in enumerate(selected):
+                if check_abort is not None:
+                    check_abort()
+                seg_path = os.path.join(work_abs, f"seg_{idx:04d}.ts")
+                last_exc = None
+                prev_total = total_bytes
+                seg_ok = False
+                for attempt in range(4):
+                    try:
+                        if os.path.exists(seg_path):
+                            try:
+                                os.remove(seg_path)
+                            except OSError:
+                                pass
+
+                        def _inc_bytes(n):
+                            nonlocal total_bytes
+                            if n and n > 0:
+                                total_bytes += int(n)
+                                if on_bytes is not None:
+                                    on_bytes(int(n))
+
+                        got = self._hls_http_get(
+                            seg["url"], timeout=timeout, session=sess, headers=headers,
+                            verify_state=verify_state, sink_path=seg_path,
+                            on_chunk=_inc_bytes,
+                            check_abort=check_abort,
+                        )
+
+                        # 若外部替代实现直接返回 bytes 而未写文件，则补写到 seg_path
+                        if not os.path.exists(seg_path) and isinstance(got, (bytes, bytearray)):
+                            with open(seg_path, "wb") as sf:
+                                for off in range(0, len(got), 65536):
+                                    chunk = bytes(got[off:off + 65536])
+                                    sf.write(chunk)
+                                    total_bytes += len(chunk)
+                                    if on_bytes is not None:
+                                        on_bytes(len(chunk))
+                        if not os.path.exists(seg_path):
+                            raise RuntimeError("连接失败")
+                        seg_ok = True
+                        break
+                    except Exception as exc:
+                        msg = str(exc or "")
+                        if any(k in msg for k in ("已暂停", "磁盘空间不足", "临时目录", "拉流卡住", "拉流超过总时限")):
+                            raise
+                        last_exc = exc
+                        if attempt < 3:
+                            try:
+                                time.sleep([0.5, 1.5, 3.0][attempt])
+                            except Exception:
+                                pass
+                            continue
+                        break
+                if not seg_ok:
+                    try:
+                        if os.path.exists(seg_path):
+                            os.remove(seg_path)
+                    except OSError:
+                        pass
+                    raise RuntimeError(self._hls_reason_from_exc(last_exc))
+                seg_sz = os.path.getsize(seg_path)
+                if total_bytes == prev_total and seg_sz > 0:
+                    # 兼容替代 _hls_http_get 直接写文件但未触发 on_chunk 的情况
+                    total_bytes += seg_sz
+                    if on_bytes is not None:
+                        on_bytes(seg_sz)
+                done_dur += max(0.0, float(seg.get("dur") or 0.0))
+                if on_progress is not None:
+                    try:
+                        on_progress(done_dur, total_selected_dur or done_dur)
+                    except Exception:
+                        pass
+
+            max_dur = max([float(s.get("dur") or 0.0) for s in selected] + [1.0])
+            out_lines = [
+                "#EXTM3U",
+                "#EXT-X-VERSION:3",
+                f"#EXT-X-TARGETDURATION:{max(1, int(max_dur + 0.999))}",
+                "#EXT-X-MEDIA-SEQUENCE:0",
+            ]
+            for idx, seg in enumerate(selected):
+                if seg.get("discontinuity"):
+                    out_lines.append("#EXT-X-DISCONTINUITY")
+                if seg.get("key"):
+                    out_lines.append(_rewrite_key_line(str(seg["key"])))
+                out_lines.append(str(seg.get("extinf") or "#EXTINF:0,"))
+                out_lines.append(f"seg_{idx:04d}.ts")
+            out_lines.append("#EXT-X-ENDLIST")
+            local_m3u8 = os.path.join(work_abs, "local.m3u8")
+            with open(local_m3u8, "w", encoding="utf-8", newline="\n") as f:
+                f.write("\n".join(out_lines) + "\n")
+            ok = True
+            return local_m3u8, float(done_dur), int(total_bytes)
+        finally:
+            if own_session and sess is not None:
+                try:
+                    sess.close()
+                except Exception:
+                    pass
+            if not ok:
+                self._hls_cleanup_dir(work_abs)
+
     def _download(self, job: dict, idx: int = 0) -> tuple[str, str]:
         mac, a, b = job["mac"], job["start"], job["end"]
         # 前后各留 overlap_sec(默认2秒) 重叠，确保关键帧(GOP)对齐，切片衔接处一秒不缺！
@@ -2808,31 +3342,121 @@ class CameraBackupManager:
             raise RuntimeError("找不到 ffmpeg，请安装 imageio-ffmpeg 或配置 PATH")
         ts_path = os.path.join(self.tmp_dir, f"{_safe_name(mac, 'dev')}_{a}_{b}.ts")
         dur = max(1, b - a)
-        cmd = [
-            ff, "-hide_banner", "-loglevel", "info",
-            "-threads", "2",
-            "-progress", "pipe:1", "-nostats",
-            *self._ffmpeg_hls_input_args(url),
-            "-user_agent", UA, "-referer", "https://video.komect.com/",
-            "-analyzeduration", "3000000", "-probesize", "3000000",
-            "-reconnect", "1", "-reconnect_streamed", "1",
-            "-reconnect_delay_max", "5",
-            "-rw_timeout", "30000000",
-            "-i", url,
-            "-map", "0:v:0", "-map", "0:a:0?",
-            "-c", "copy",
-            "-t", str(dur + ov * 2 + 4),
-            "-avoid_negative_ts", "make_zero",
-            "-threads", "2",
-            "-f", "mpegts", "-y", ts_path,
-        ]
-        proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            creationflags=LOW_PRIORITY_CREATE_FLAGS,
-            env=self._ffmpeg_clean_env(),
-        )
+        deadline = time.time() + min(dur * (8 if job.get("slow") else 4) + 300, 3 * 3600)
+        is_hls = self._is_hls_url(url)
+        hls_dir = None
+        if is_hls:
+            hls_dir = os.path.join(
+                self.tmp_dir,
+                f"_hls_dl_{_safe_name(mac, 'dev')}_{a}_{b}_{time.time_ns()}",
+            )
+            hls_state = {"bytes": 0, "last_progress": time.time(), "last_disk_chk": time.time()}
+
+            def _on_bytes(delta: int):
+                if not delta or delta <= 0:
+                    return
+                hls_state["bytes"] += int(delta)
+                hls_state["last_progress"] = time.time()
+                self.transfer.board.record_ydkj_down(int(delta))
+                with self.lock:
+                    if idx in self.active:
+                        self.active[idx]["bytes"] = hls_state["bytes"]
+
+            def _on_progress(done_sec: float, total_sec: float):
+                hls_state["last_progress"] = time.time()
+                if total_sec and total_sec > 0:
+                    pct = max(0.0, min(95.0, (float(done_sec) / float(total_sec)) * 95.0))
+                else:
+                    pct = min(95.0, hls_state["bytes"] / float(max(1, dur)) * 95.0)
+                with self.lock:
+                    if idx in self.active:
+                        self.active[idx]["pct"] = round(pct, 1)
+
+            def _check_abort():
+                if self._stop or self.cfg.get("paused") or (not self.cfg.get("enabled") and not job.get("force")):
+                    raise RuntimeError("已暂停")
+                now_t = time.time()
+                if now_t > deadline:
+                    raise RuntimeError("拉流超过总时限")
+                if now_t - hls_state["last_progress"] > 180:
+                    raise RuntimeError("拉流卡住(180s 无新数据)")
+                if now_t - hls_state["last_disk_chk"] >= 5.0:
+                    hls_state["last_disk_chk"] = now_t
+                    try:
+                        need_min = max(1.0, float(self.cfg.get("min_free_gb", 5) or 5) * 0.5)
+                        free_now = shutil.disk_usage(self.tmp_dir).free / float(1 << 30)
+                        if free_now < need_min:
+                            raise RuntimeError(
+                                f"磁盘空间不足({free_now:.1f}GB < 紧急底线{need_min:.1f}GB)，已紧急中止拉流"
+                            )
+                    except OSError:
+                        pass
+                    tmp_cap_b = float(self.cfg.get("tmp_max_gb", 5) or 5) * (1 << 30)
+                    if tmp_cap_b > 0:
+                        _, tmp_now = self.tmp_usage()
+                        if tmp_now > tmp_cap_b * 1.25:
+                            self.cleanup_tmp(force=False)
+                            _, tmp_now = self.tmp_usage()
+                            if tmp_now > tmp_cap_b * 1.25:
+                                raise RuntimeError(
+                                    f"拉流临时目录已严重超限({tmp_now / float(1 << 30):.1f}GB > 上限 {self.cfg.get('tmp_max_gb', 5)}GB×1.25)，已紧急中止当前拉流"
+                                )
+
+            try:
+                local_m3u8, _fetched_secs, total_bytes = self._fetch_hls_to_local(
+                    url, hls_dir, max_seconds=0, timeout=30.0,
+                    on_bytes=_on_bytes, on_progress=_on_progress, check_abort=_check_abort,
+                )
+                if hls_state["bytes"] <= 0 and int(total_bytes or 0) > 0:
+                    _on_bytes(int(total_bytes))
+                with self.lock:
+                    if idx in self.active:
+                        self.active[idx]["pct"] = 95.0
+                cmd = [
+                    ff, "-hide_banner", "-loglevel", "error", "-threads", "2",
+                    "-allowed_extensions", "ALL", "-extension_picky", "0",
+                    "-progress", "pipe:1", "-nostats",
+                    "-i", local_m3u8, "-map", "0:v:0", "-map", "0:a:0?",
+                    "-c", "copy", "-t", str(dur + ov * 2 + 4),
+                    "-avoid_negative_ts", "make_zero", "-threads", "2",
+                    "-f", "mpegts", "-y", ts_path,
+                ]
+            except Exception as exc:
+                self._hls_cleanup_dir(hls_dir)
+                hls_dir = None
+                msg = sanitize_log_text(str(exc or type(exc).__name__))
+                raise RuntimeError(msg)
+        else:
+            cmd = [
+                ff, "-hide_banner", "-loglevel", "info",
+                "-threads", "2",
+                "-progress", "pipe:1", "-nostats",
+                *self._ffmpeg_hls_input_args(url),
+                "-user_agent", UA, "-referer", "https://video.komect.com/",
+                "-analyzeduration", "3000000", "-probesize", "3000000",
+                "-reconnect", "1", "-reconnect_streamed", "1",
+                "-reconnect_delay_max", "5",
+                "-rw_timeout", "30000000",
+                "-i", url,
+                "-map", "0:v:0", "-map", "0:a:0?",
+                "-c", "copy",
+                "-t", str(dur + ov * 2 + 4),
+                "-avoid_negative_ts", "make_zero",
+                "-threads", "2",
+                "-f", "mpegts", "-y", ts_path,
+            ]
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                creationflags=LOW_PRIORITY_CREATE_FLAGS,
+                env=self._ffmpeg_clean_env(),
+            )
+        except Exception:
+            if hls_dir:
+                self._hls_cleanup_dir(hls_dir)
+            raise
         self._register_proc(proc)
         errbuf: list[str] = []
         last_progress = time.time()
@@ -2840,10 +3464,11 @@ class CameraBackupManager:
         last_sz = 0
         last_reported_sz = 0
         last_disk_chk = time.time()
-        deadline = time.time() + min(dur * (8 if job.get("slow") else 4) + 300, 3 * 3600)
 
         def _report_ydkj_delta():
             nonlocal last_reported_sz
+            if is_hls:
+                return
             try:
                 if os.path.exists(ts_path):
                     cur_sz = os.path.getsize(ts_path)
@@ -2893,7 +3518,10 @@ class CameraBackupManager:
                             if us > last_us:
                                 last_us = us
                                 last_progress = time.time()
-                            pct = max(0.0, min(99.0, us / 1e6 / dur * 100))
+                            if is_hls:
+                                pct = max(95.0, min(99.0, 95.0 + min(4.0, us / 1e6 / dur * 4.0)))
+                            else:
+                                pct = max(0.0, min(99.0, us / 1e6 / dur * 100))
                             with self.lock:
                                 if idx in self.active:
                                     self.active[idx]["pct"] = round(pct, 1)
@@ -2967,6 +3595,8 @@ class CameraBackupManager:
                         os.remove(ts_path)
                 except OSError:
                     pass
+            if hls_dir:
+                self._hls_cleanup_dir(hls_dir)
 
     @staticmethod
     def _judge_duration(dur: float, span: int) -> tuple[bool, bool]:
@@ -4205,23 +4835,43 @@ class CameraBackupManager:
     # ---------------- 临时文件清理 ----------------
 
     def tmp_usage(self) -> tuple[int, int]:
+        """递归统计拉流临时目录（含下载中的 _hls_* 分片子目录）文件数与总字节数。"""
         n = total = 0
         try:
-            for fn in os.listdir(self.tmp_dir):
-                p = os.path.join(self.tmp_dir, fn)
-                if os.path.isfile(p):
-                    n += 1
-                    total += os.path.getsize(p)
+            for root, _dirs, files in os.walk(self.tmp_dir):
+                for fn in files:
+                    p = os.path.join(root, fn)
+                    try:
+                        if os.path.isfile(p):
+                            n += 1
+                            total += os.path.getsize(p)
+                    except OSError:
+                        continue
         except OSError:
             pass
         return n, total
 
+    @staticmethod
+    def _dir_usage(path: str) -> tuple[int, int]:
+        n = 0
+        total = 0
+        for root, _dirs, files in os.walk(path):
+            for fn in files:
+                fp = os.path.join(root, fn)
+                try:
+                    if os.path.isfile(fp):
+                        n += 1
+                        total += os.path.getsize(fp)
+                except OSError:
+                    continue
+        return n, total
+
     def cleanup_tmp(self, force: bool = False) -> dict:
-        """清理拉流临时目录孤儿 .ts/.mp4/.bin：
-        - 跳过当前正在活跃拉流/转封装的切片文件；
-        - 非活跃的孤儿临时文件超过 30 分钟即清理（force=True 时立刻清理），防止异常崩溃导致临时目录膨胀。
+        """清理拉流临时目录孤儿 .ts/.mp4/.bin 及崩溃遗留的 _hls_* 孤儿目录：
+        - 跳过当前正在活跃拉流/转封装的切片文件与 _active_hls_dirs 中登记的活动目录；
+        - 非活跃孤儿文件/目录超过 30 分钟即清理（force=True 时立刻清理），防止异常崩溃导致临时目录膨胀。
         """
-        orphan_ttl = 1800  # 30 分钟（活跃任务文件受保护不删）
+        orphan_ttl = 1800  # 30 分钟（活跃任务文件/目录受保护不删）
         now = time.time()
         n = freed = 0
         files = []
@@ -4230,6 +4880,7 @@ class CameraBackupManager:
                 f"{_safe_name(v.get('mac', ''), 'dev')}_{v.get('start')}_{v.get('end')}"
                 for v in self.active.values()
             }
+            active_dirs = {os.path.abspath(x) for x in getattr(self, "_active_hls_dirs", set())}
         try:
             names = os.listdir(self.tmp_dir)
         except OSError:
@@ -4237,6 +4888,32 @@ class CameraBackupManager:
         for fn in names:
             p = os.path.join(self.tmp_dir, fn)
             try:
+                if os.path.isdir(p):
+                    if not fn.startswith("_hls_"):
+                        continue
+                    if os.path.abspath(p) in active_dirs:
+                        continue
+                    st = os.stat(p)
+                    mtimes = [st.st_mtime]
+                    try:
+                        for root, _ds, fs in os.walk(p):
+                            for sub_fn in fs:
+                                try:
+                                    mtimes.append(os.path.getmtime(os.path.join(root, sub_fn)))
+                                except OSError:
+                                    pass
+                    except OSError:
+                        pass
+                    age = now - max(mtimes)
+                    if not force and age <= orphan_ttl:
+                        continue
+                    dn, dsz = self._dir_usage(p)
+                    shutil.rmtree(p, ignore_errors=True)
+                    if os.path.exists(p):
+                        continue
+                    n += max(1, dn)
+                    freed += dsz
+                    continue
                 if not os.path.isfile(p):
                     continue
                 if any(fn.startswith(pref) for pref in active_prefixes if pref):

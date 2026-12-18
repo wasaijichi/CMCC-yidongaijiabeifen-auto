@@ -90,7 +90,7 @@ except ImportError:
     qrcode = None
 
 APP_NAME = "移动爱家监控备份助手"
-APP_VERSION = "1.0.5"
+APP_VERSION = "1.0.6"
 GITHUB_REPO_URL = "https://github.com/wasaijichi/CMCC-yidongaijiabeifen-auto"
 GITHUB_AUTHOR = "Wasaijichi"
 AVAILABLE_DRIVES = [chr(c) for c in range(ord("M"), ord("Z") + 1)]
@@ -1680,6 +1680,9 @@ class SmartRecommendDialog(QDialog):
             ["摄像头名称", "录像段数", "总时长", "实测/估码率", "全天预计占用", "尚未备份", "备注"],
             stretch_cols=(0, 6),
         )
+        self.tbl_est.horizontalHeaderItem(1).setToolTip(
+            "云端原始连续录制分段数：摄像头重连、跨天切段等会让一天分成 2~4 段，总时长仍完整，备份时会自动无缝切分为 30 分钟 MP4。"
+        )
         le.addWidget(self.tbl_est, 1)
 
         self.lbl_est_total = QLabel("点击上方「实测预测」查询每一台摄像头一天的真实录像时长与占用空间（GB）")
@@ -1982,6 +1985,9 @@ class SmartRecommendDialog(QDialog):
                         vals = [r.get("name") or "", "-", "-", "-", "-", "-", r["error"]]
                     else:
                         hrs = r["duration"] / 3600.0
+                        status_txt = "已全部备份" if r["missing_slices"] == 0 else "待备份"
+                        src_txt = str(r.get("bitrate_source") or res.get("bitrate_source") or "").strip()
+                        remark = f"{status_txt} · {src_txt}" if src_txt else status_txt
                         vals = [
                             r["name"],
                             str(r["segments"]),
@@ -1989,7 +1995,7 @@ class SmartRecommendDialog(QDialog):
                             f"{r['gb_per_hour']:.2f} GB/h",
                             f"{r['gb']:.2f} GB",
                             f"{r['missing_gb']:.2f} GB ({r['missing_slices']}片)",
-                            "已全部备份" if r["missing_slices"] == 0 else "待备份",
+                            remark,
                         ]
                     for c, v in enumerate(vals):
                         self.tbl_est.setItem(i, c, QTableWidgetItem(v))

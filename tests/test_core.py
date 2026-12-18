@@ -588,6 +588,7 @@ class CoreUnitTests(unittest.TestCase):
         r = mgr.rescue_earliest_days(days=2.0)
         self.assertTrue(r["ok"])
         self.assertGreater(r["queued"], 0)
+        mgr.stop()
 
     def test_token_replacement_and_auto_renewal_for_both_services(self):
         """验证移动爱家与移动云盘的登录态替换、401自动续期重试及落盘持久化。"""
@@ -943,7 +944,10 @@ class CoreUnitTests(unittest.TestCase):
             Path(ts).write_bytes(b"T" * (7 * 200 * 1024))
             return 0, b"", b""
 
-        with mock.patch.object(mgr2, "_run_subprocess", side_effect=lambda cmd, **kw: fake_run(cmd, **kw)), \
+        local_hls2 = Path(mgr2.tmp_dir) / "mock_local.m3u8"
+        local_hls2.write_text("#EXTM3U\n#EXT-X-ENDLIST\n", encoding="utf-8")
+        with mock.patch.object(mgr2, "_fetch_hls_to_local", return_value=(str(local_hls2), 7.0, 0)), \
+             mock.patch.object(mgr2, "_run_subprocess", side_effect=lambda cmd, **kw: fake_run(cmd, **kw)), \
              mock.patch.object(mgr2, "_probe_video_codec", return_value=("h264", "aac", 7.0)):
             bps, src, reason = mgr2._sample_one_camera_bps("M2")
         self.assertAlmostEqual(bps, 200 * 1024.0, delta=1024)
@@ -1628,6 +1632,9 @@ class CoreUnitTests(unittest.TestCase):
             ffmpeg_getter=lambda: "fake_ffmpeg",
         )
         mgr.set_config({"min_free_gb": 1, "tmp_max_gb": 2})
+        local_hls = Path(mgr.tmp_dir) / "mock_local.m3u8"
+        local_hls.write_text("#EXTM3U\n#EXT-X-ENDLIST\n", encoding="utf-8")
+        mgr._fetch_hls_to_local = mock.Mock(return_value=(str(local_hls), 0.0, 0))
         now = int(time.time())
         job = {"key": "AABBCCDDEEFF|%d|%d" % (now - 3600, now - 1800), "mac": "AABBCCDDEEFF",
                "start": now - 3600, "end": now - 1800, "name": "测试"}
@@ -2320,6 +2327,9 @@ class CoreUnitTests(unittest.TestCase):
             ffmpeg_getter=lambda: "ffmpeg",
             log_cb=logs.append,
         )
+        local_hls = Path(mgr.tmp_dir) / "mock_local.m3u8"
+        local_hls.write_text("#EXTM3U\n#EXT-X-ENDLIST\n", encoding="utf-8")
+        mgr._fetch_hls_to_local = mock.Mock(return_value=(str(local_hls), 0.0, 0))
         with mock.patch.object(camera_backup.subprocess, "Popen", return_value=_FakeProc()):
             with self.assertRaises(RuntimeError):
                 mgr._download({"mac": "AABBCCDDEEFF", "start": 1000, "end": 1001}, idx=0)
@@ -3371,6 +3381,14 @@ class CoreUnitTests(unittest.TestCase):
             data_dir=str(self.base / "bk_t9_dual"), yk=yk, transfer_engine=self.engine,
             ffmpeg_getter=lambda: "fake_ffmpeg", log_cb=lambda _m: None,
         )
+        local_hls = Path(mgr.tmp_dir) / "mock_local.m3u8"
+        local_hls.write_text("#EXTM3U\n#EXT-X-ENDLIST\n", encoding="utf-8")
+        fetch_calls = []
+
+        def fake_fetch(url, work_dir, **kw):
+            fetch_calls.append((url, work_dir, dict(kw)))
+            return str(local_hls), 20.0, 1000
+
         run_cmds = []
 
         def fake_run(cmd, **kw):
@@ -3380,7 +3398,8 @@ class CoreUnitTests(unittest.TestCase):
             Path(cmd[-1]).write_bytes(b"S" * int(clip * bps))
             return 0, b"out_time_us=20000000\nprogress=end\n", b""
 
-        with mock.patch.object(mgr, "_run_subprocess", side_effect=fake_run), \
+        with mock.patch.object(mgr, "_fetch_hls_to_local", side_effect=fake_fetch), \
+             mock.patch.object(mgr, "_run_subprocess", side_effect=fake_run), \
              mock.patch.object(mgr, "_probe_video_codec", return_value=("h264", "aac", 20.0)):
             bps, src, reason = mgr._sample_one_camera_bps("M1", name="客厅", target_secs=20)
         self.assertEqual(reason, "")
@@ -3392,16 +3411,21 @@ class CoreUnitTests(unittest.TestCase):
         self.assertAlmostEqual(channel_calls[0][2], now - 600, delta=5)
         self.assertEqual(len(pb_calls), 2)
         self.assertEqual(len(run_cmds), 2)
+        self.assertEqual(len(fetch_calls), 2, "双时段应调用两次 Python HLS 拉流")
+        for _u, _wd, kw in fetch_calls:
+            self.assertEqual(kw.get("max_seconds"), 20.0)
+            self.assertEqual(kw.get("timeout"), 20.0)
         for (mac, s, e), cmd in zip(pb_calls, run_cmds):
             self.assertEqual(mac, "M1")
             self.assertEqual(e - s, 45, "每次应申请 clip_secs(20)+25=45 秒安全播放列表")
             self.assertEqual(cmd[cmd.index("-t") + 1], "20")
-            for flag in ("-analyzeduration", "-probesize", "-reconnect", "-reconnect_streamed",
-                         "-reconnect_delay_max", "-rw_timeout", "-avoid_negative_ts",
+            for flag in ("-allowed_extensions", "-extension_picky", "-avoid_negative_ts",
                          "-progress", "-nostats"):
                 self.assertIn(flag, cmd)
+            self.assertEqual(cmd[cmd.index("-allowed_extensions") + 1], "ALL")
+            self.assertEqual(cmd[cmd.index("-extension_picky") + 1], "0")
             self.assertEqual(cmd[cmd.index("-progress") + 1], "pipe:1")
-            self.assertEqual(cmd[cmd.index("-rw_timeout") + 1], "25000000")
+            self.assertIn(str(local_hls), cmd)
         self.assertGreaterEqual(pb_calls[0][1], m_s)
         self.assertLessEqual(pb_calls[0][2], m_e)
         self.assertGreaterEqual(pb_calls[1][1], a_s)
@@ -3421,7 +3445,10 @@ class CoreUnitTests(unittest.TestCase):
             Path(cmd[-1]).write_bytes(b"O" * (20 * 100 * 1024))
             return 0, b"frame=1\nout_time_us=20000000\nprogress=end\n", b""
 
-        with mock.patch.object(mgr2, "_run_subprocess", side_effect=fake_run_out), \
+        local_hls2 = Path(mgr2.tmp_dir) / "mock_local.m3u8"
+        local_hls2.write_text("#EXTM3U\n#EXT-X-ENDLIST\n", encoding="utf-8")
+        with mock.patch.object(mgr2, "_fetch_hls_to_local", return_value=(str(local_hls2), 20.0, 0)), \
+             mock.patch.object(mgr2, "_run_subprocess", side_effect=fake_run_out), \
              mock.patch.object(mgr2, "_probe_video_codec", return_value=("hevc", "aac", 0.0)):
             bps2, src2, reason2 = mgr2._sample_one_camera_bps("M2", name="门口")
         self.assertEqual(reason2, "")
@@ -3449,6 +3476,8 @@ class CoreUnitTests(unittest.TestCase):
             data_dir=str(self.base / "bk_t9_retry"), yk=yk, transfer_engine=self.engine,
             ffmpeg_getter=lambda: "fake_ffmpeg", log_cb=logs.append,
         )
+        local_hls = Path(mgr.tmp_dir) / "mock_local.m3u8"
+        local_hls.write_text("#EXTM3U\n#EXT-X-ENDLIST\n", encoding="utf-8")
         calls = []
 
         def fake_run(cmd, **kw):
@@ -3459,7 +3488,8 @@ class CoreUnitTests(unittest.TestCase):
             Path(cmd[-1]).write_bytes(b"S" * (30 * 100 * 1024))
             return 0, b"", b""
 
-        with mock.patch.object(mgr, "_run_subprocess", side_effect=fake_run), \
+        with mock.patch.object(mgr, "_fetch_hls_to_local", return_value=(str(local_hls), 30.0, 0)), \
+             mock.patch.object(mgr, "_run_subprocess", side_effect=fake_run), \
              mock.patch.object(mgr, "_probe_video_codec", return_value=("h264", "aac", 30.0)):
             bps, src, reason = mgr._sample_one_camera_bps("M1", name="客厅")
         self.assertEqual(reason, "")
@@ -3514,7 +3544,10 @@ class CoreUnitTests(unittest.TestCase):
             data_dir=str(self.base / "bk_t9_timeout"), yk=yk4, transfer_engine=self.engine,
             ffmpeg_getter=lambda: "fake_ffmpeg", log_cb=logs4.append,
         )
-        with mock.patch.object(mgr4, "_run_subprocess", side_effect=_sp.TimeoutExpired(["ffmpeg"], 45)):
+        local_hls4 = Path(mgr4.tmp_dir) / "mock_local.m3u8"
+        local_hls4.write_text("#EXTM3U\n#EXT-X-ENDLIST\n", encoding="utf-8")
+        with mock.patch.object(mgr4, "_fetch_hls_to_local", return_value=(str(local_hls4), 30.0, 0)), \
+             mock.patch.object(mgr4, "_run_subprocess", side_effect=_sp.TimeoutExpired(["ffmpeg"], 45)):
             bps4, src4, reason4 = mgr4._sample_one_camera_bps("M4", name="车库")
         self.assertEqual((bps4, src4, reason4), (0.0, "", "拉流超时"))
         self.assertTrue(any("码率采样失败 车库: 拉流超时" in m for m in logs4))
@@ -3801,6 +3834,481 @@ class CoreUnitTests(unittest.TestCase):
                 time.sleep(0.02)
             qapp.processEvents()
             self.assertTrue(any(c["force_live"] is True for c in mgr.probe_calls))
+        finally:
+            try:
+                dlg.close()
+            except Exception:
+                pass
+            qapp.processEvents()
+            for h in list(logging.getLogger().handlers):
+                fn = getattr(h, "baseFilename", "")
+                if fn.startswith(str(self.base)):
+                    try:
+                        h.close()
+                    except Exception:
+                        pass
+                    logging.getLogger().removeHandler(h)
+
+
+    def test_task010_python_hls_fetch_and_ssl_fallback(self):
+        """TASK-010 E1：Python HLS 直连、certifi 优先 + SSLError 降级 verify=False、max_seconds/KEY/DISCONTINUITY 改写、破片 3 次重试后抛错。"""
+        class _Resp:
+            def __init__(self, status, body=b""):
+                self.status_code = status
+                self.content = body
+                self.closed = False
+
+            def iter_content(self, chunk_size=65536):
+                for i in range(0, len(self.content), chunk_size):
+                    yield self.content[i:i + chunk_size]
+
+            def close(self):
+                self.closed = True
+
+        master = (
+            "#EXTM3U\n"
+            "#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=1920x1080\n"
+            "media.m3u8?session=abc&sign=xyz\n"
+        )
+        media = (
+            "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:5\n"
+            '#EXT-X-KEY:METHOD=AES-128,URI="https://key.test/key.bin?token=KKK",IV=0x00000000000000000000000000000001\n'
+            "#EXTINF:4.0,\nseg0.ts?session=abc&sign=xyz\n"
+            "#EXT-X-DISCONTINUITY\n#EXTINF:5.0,\nseg1.ts\n"
+            "#EXTINF:5.0,\nseg2.ts\n#EXT-X-ENDLIST\n"
+        )
+        seg_data = {
+            "seg0.ts": b"a" * 70000,
+            "seg1.ts": b"b" * 80000,
+            "seg2.ts": b"c" * 90000,
+            "key.bin": b"0123456789abcdef",
+        }
+        state = {"ssl_done": False, "ses": None}
+
+        class _FakeSess:
+            def __init__(self, handler):
+                self.trust_env = None
+                self.calls = []
+                self.closed = False
+                self._handler = handler
+                state["ses"] = self
+
+            def get(self, url, headers=None, timeout=None, verify=None, stream=False):
+                self.calls.append({
+                    "url": url, "headers": dict(headers or {}),
+                    "timeout": timeout, "verify": verify, "stream": stream,
+                })
+                return self._handler(url, verify)
+
+            def close(self):
+                self.closed = True
+
+        def handler_ok(url, verify):
+            if "master.m3u8" in url:
+                if not state["ssl_done"] and verify is not False:
+                    state["ssl_done"] = True
+                    raise camera_backup.requests.exceptions.SSLError(
+                        "certificate verify failed https://media.hyregion.zjcloud.com:9443/x.m3u8?session=abc&sign=xyz"
+                    )
+                return _Resp(200, master.encode("utf-8"))
+            if "media.m3u8" in url:
+                return _Resp(200, media.encode("utf-8"))
+            for k, v in seg_data.items():
+                if k in url:
+                    return _Resp(200, v)
+            return _Resp(404, b"not found")
+
+        logs = []
+        mgr = camera_backup.CameraBackupManager(
+            data_dir=str(self.base / "bk_t10_hls"), yk=_FakeYdkjClient(), transfer_engine=self.engine,
+            ffmpeg_getter=lambda: "fake_ffmpeg", log_cb=logs.append,
+        )
+        work = os.path.join(mgr.tmp_dir, "_hls_unit_ok")
+        with mock.patch.object(camera_backup.requests, "Session", side_effect=lambda: _FakeSess(handler_ok)):
+            local_m3u8, secs, nbytes = mgr._fetch_hls_to_local(
+                "https://media.hyregion.zjcloud.com:9443/path/master.m3u8?session=secretval&sign=secret_sign",
+                work, max_seconds=7.0, timeout=20.0,
+            )
+        try:
+            self.assertEqual(os.path.abspath(local_m3u8), os.path.abspath(os.path.join(work, "local.m3u8")))
+            self.assertAlmostEqual(secs, 9.0, delta=0.01)  # seg0 4s + seg1 5s 覆盖 7+2s，seg2 不下载
+            self.assertEqual(nbytes, len(seg_data["seg0.ts"]) + len(seg_data["seg1.ts"]))
+            self.assertTrue(os.path.isfile(os.path.join(work, "key_0.key")))
+            self.assertEqual(Path(work, "key_0.key").read_bytes(), seg_data["key.bin"])
+            self.assertTrue(os.path.isfile(os.path.join(work, "seg_0000.ts")))
+            self.assertTrue(os.path.isfile(os.path.join(work, "seg_0001.ts")))
+            self.assertFalse(os.path.exists(os.path.join(work, "seg_0002.ts")))
+            local_txt = Path(local_m3u8).read_text(encoding="utf-8")
+            self.assertIn("#EXT-X-DISCONTINUITY", local_txt)
+            self.assertIn('URI="key_0.key"', local_txt)
+            self.assertNotIn("key.bin", local_txt)
+            self.assertIn("#EXT-X-ENDLIST", local_txt)
+            self.assertIn("seg_0000.ts", local_txt)
+            self.assertIn("seg_0001.ts", local_txt)
+            self.assertNotIn("seg_0002.ts", local_txt)
+
+            sess = state["ses"]
+            self.assertIsNotNone(sess)
+            self.assertFalse(sess.trust_env)
+            self.assertTrue(sess.closed)
+            self.assertTrue(sess.calls)
+            # 首次请求使用 certifi 优先校验；SSL 失败后全部切 verify=False
+            self.assertEqual(sess.calls[0]["verify"], camera_backup.CameraBackupManager._hls_default_verify())
+            self.assertEqual(sess.calls[1]["verify"], False)
+            self.assertTrue(all(c["verify"] is False for c in sess.calls[1:]))
+            self.assertTrue(all(c["stream"] is True for c in sess.calls))
+            self.assertTrue(all(c["timeout"] == 20.0 for c in sess.calls))
+            self.assertTrue(all("Mozilla/5.0" in c["headers"].get("User-Agent", "") for c in sess.calls))
+            self.assertTrue(all(c["headers"].get("Referer") == "https://video.komect.com/" for c in sess.calls))
+            self.assertTrue(any("master.m3u8" in c["url"] for c in sess.calls))
+            self.assertTrue(any("seg0.ts" in c["url"] for c in sess.calls))
+            self.assertTrue(any("seg1.ts" in c["url"] for c in sess.calls))
+            self.assertFalse(any("seg2.ts" in c["url"] for c in sess.calls))
+            self.assertTrue(any("HLS TLS证书校验失败" in m and "media.hyregion.zjcloud.com" in m for m in logs))
+            joined_logs = "\n".join(logs)
+            self.assertNotIn("session=secretval", joined_logs)
+            self.assertNotIn("sign=secret_sign", joined_logs)
+            self.assertNotIn("session=abc", joined_logs)
+            self.assertNotIn("token=KKK", joined_logs)
+        finally:
+            mgr._hls_cleanup_dir(work)
+
+        # 单片持续失败：最多重试 3 次（退避 0.5/1.5/3.0）后必须抛错，绝不静默丢片
+        fail_calls = {"seg": 0}
+
+        def handler_fail(url, verify):
+            if "p.m3u8" in url:
+                return _Resp(200, (
+                    "#EXTM3U\n#EXT-X-TARGETDURATION:4\n"
+                    "#EXTINF:4.0,\nbad.ts\n#EXT-X-ENDLIST\n"
+                ).encode("utf-8"))
+            if "bad.ts" in url:
+                fail_calls["seg"] += 1
+                return _Resp(500, b"err")
+            return _Resp(404)
+
+        work2 = os.path.join(mgr.tmp_dir, "_hls_unit_fail")
+        sleeps = []
+        with mock.patch.object(camera_backup.requests, "Session", side_effect=lambda: _FakeSess(handler_fail)), \
+             mock.patch("camera_backup.time.sleep", side_effect=lambda s: sleeps.append(s)):
+            with self.assertRaises(RuntimeError) as cm:
+                mgr._fetch_hls_to_local("https://h.test/p.m3u8", work2, timeout=5.0)
+        self.assertIn("HTTP 500", str(cm.exception))
+        self.assertEqual(fail_calls["seg"], 4, "首次 + 3 次重试后才失败")
+        self.assertEqual(sleeps, [0.5, 1.5, 3.0])
+        self.assertFalse(os.path.exists(work2), "失败必须清理 _hls_* 工作目录")
+        self.assertNotIn(os.path.abspath(work2), {os.path.abspath(x) for x in mgr._active_hls_dirs})
+
+        # 空列表明确报错
+        def handler_empty(url, verify):
+            return _Resp(200, b"#EXTM3U\n#EXT-X-ENDLIST\n")
+
+        work3 = os.path.join(mgr.tmp_dir, "_hls_unit_empty")
+        with mock.patch.object(camera_backup.requests, "Session", side_effect=lambda: _FakeSess(handler_empty)):
+            with self.assertRaises(RuntimeError) as cm2:
+                mgr._fetch_hls_to_local("https://h.test/e.m3u8", work3, timeout=5.0)
+        self.assertIn("HLS空列表", str(cm2.exception))
+        self.assertFalse(os.path.exists(work3))
+
+    def test_task010_sample_clip_no_false_small_sample(self):
+        """TASK-010 E2：rc!=0 且 0 字节时绝不误报样本过小，须上报 HTTP/TLS/连接/封装具体原因并写脱敏日志。"""
+        now = time.time()
+        lt = time.localtime(now)
+        day_mid = int(time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, 0, 0, 0, 0, 0, -1)))
+        m_s, m_e = day_mid + 10 * 3600, day_mid + 11 * 3600
+        yk = _FakeYdkjClient()
+        yk.get_playback_channels = lambda mac, start, end: [{"start_time": m_s, "end_time": m_e}]
+        yk.create_playback = lambda mac, s, e: {"url": "https://media.hyregion.zjcloud.com:9443/x/p.m3u8?session=abc&sign=xyz"}
+        logs = []
+        mgr = camera_backup.CameraBackupManager(
+            data_dir=str(self.base / "bk_t10_clip"), yk=yk, transfer_engine=self.engine,
+            ffmpeg_getter=lambda: "fake_ffmpeg", log_cb=logs.append,
+        )
+        local_hls = Path(mgr.tmp_dir) / "mock_local.m3u8"
+        local_hls.write_text("#EXTM3U\n#EXT-X-ENDLIST\n", encoding="utf-8")
+
+        # rc != 0 + 输出 0 字节：HTTP 403 不得归类为"样本过小"
+        calls = []
+        def fake_rc_fail(cmd, **kw):
+            calls.append(list(cmd))
+            return 1, b"", b"Error opening input file https://media.hyregion.zjcloud.com:9443/x/p.m3u8?session=abc&sign=xyz: Server returned 403 Forbidden\n"
+
+        with mock.patch.object(mgr, "_fetch_hls_to_local", return_value=(str(local_hls), 0.0, 0)), \
+             mock.patch.object(mgr, "_run_subprocess", side_effect=fake_rc_fail):
+            sz, dur, reason = mgr._pull_sample_clip("M1", m_s, m_e, 20)
+        self.assertEqual((sz, dur), (0.0, 0.0))
+        self.assertEqual(reason, "HTTP 403")
+        self.assertNotEqual(reason, "样本过小")
+        self.assertEqual(len(calls), 2, "首次失败后应在外层更早中点再试 1 次")
+        joined = "\n".join(logs)
+        self.assertIn("ffmpeg采样失败", joined)
+        self.assertIn("HTTP 403", joined)
+        self.assertNotIn("session=abc", joined)
+        self.assertNotIn("sign=xyz", joined)
+
+        # 分类函数覆盖 TLS / 超时 / 连接 / 封装
+        self.assertEqual(camera_backup.CameraBackupManager._classify_ffmpeg_rc_error(
+            "gnutls_handshake() failed: The TLS connection was non-properly terminated"), "TLS证书错误")
+        self.assertEqual(camera_backup.CameraBackupManager._classify_ffmpeg_rc_error(
+            "Connection timed out after 30s"), "拉流超时")
+        self.assertEqual(camera_backup.CameraBackupManager._classify_ffmpeg_rc_error(
+            "Connection refused"), "连接失败")
+        self.assertEqual(camera_backup.CameraBackupManager._classify_ffmpeg_rc_error(
+            "Invalid data found when processing input"), "FFmpeg封装失败")
+        self.assertEqual(camera_backup.CameraBackupManager._classify_ffmpeg_rc_error(
+            "HTTP error 403 Forbidden"), "HTTP 403")
+
+        # rc == 0 且输出 < 32KB：才允许报"样本过小"
+        def fake_small(cmd, **kw):
+            Path(cmd[-1]).write_bytes(b"x" * 1024)
+            return 0, b"", b""
+
+        logs2 = []
+        mgr.log = logs2.append
+        with mock.patch.object(mgr, "_fetch_hls_to_local", return_value=(str(local_hls), 0.0, 0)), \
+             mock.patch.object(mgr, "_run_subprocess", side_effect=fake_small):
+            sz2, dur2, reason2 = mgr._pull_sample_clip("M1", m_s, m_e, 20)
+        self.assertEqual((sz2, dur2, reason2), (0.0, 0.0, "样本过小"))
+        self.assertFalse(any("ffmpeg采样失败" in m for m in logs2))
+
+    def test_task010_download_uses_python_hls_and_cleans_dir(self):
+        """TASK-010 E3：_download 走 Python HLS 拉流、board.record_ydkj_down 记账、本地封装 .ts、finally 清理目录；tmp_usage/cleanup_tmp 递归处理孤儿目录。"""
+        yk = _FakeYdkjClient()
+        mgr = camera_backup.CameraBackupManager(
+            data_dir=str(self.base / "bk_t10_dl"), yk=yk, transfer_engine=self.engine,
+            ffmpeg_getter=lambda: "fake_ffmpeg", log_cb=lambda _m: None,
+        )
+        now = int(time.time())
+        a, b = now - 3600, now - 1800
+        job = {"key": f"AABBCCDDEEFF|{a}|{b}", "mac": "AABBCCDDEEFF", "start": a, "end": b, "name": "测试"}
+        mgr.active[0] = {"key": job["key"], "mac": "AABBCCDDEEFF", "start": a, "end": b,
+                         "name": "测试", "pct": 0, "bytes": 0}
+        fetch_calls = []
+
+        def fake_fetch(url, work_dir, max_seconds=0, timeout=20.0,
+                       on_bytes=None, on_progress=None, check_abort=None):
+            fetch_calls.append({
+                "url": url, "work_dir": work_dir, "max_seconds": max_seconds,
+                "timeout": timeout, "on_bytes": on_bytes, "on_progress": on_progress,
+                "check_abort": check_abort,
+            })
+            os.makedirs(work_dir, exist_ok=True)
+            local = os.path.join(work_dir, "local.m3u8")
+            Path(local).write_text("#EXTM3U\n#EXTINF:4.0,\nseg_0000.ts\n#EXT-X-ENDLIST\n", encoding="utf-8")
+            Path(work_dir, "seg_0000.ts").write_bytes(b"S" * 10240)
+            if check_abort:
+                check_abort()
+            if on_progress:
+                on_progress(10, 30)
+            if on_bytes:
+                on_bytes(4096)
+                on_bytes(6144)
+            if on_progress:
+                on_progress(30, 30)
+            return local, 30.0, 10240
+
+        class _Stream:
+            def __init__(self, lines):
+                self.lines = list(lines)
+
+            def readline(self):
+                return self.lines.pop(0) if self.lines else b""
+
+        popen_cmds = []
+
+        class _FakeProc:
+            def __init__(self, cmd, **kw):
+                popen_cmds.append(list(cmd))
+                self.ts = cmd[-1]
+                Path(self.ts).write_bytes(b"T" * (64 * 1024))
+                self.stdout = _Stream([b"out_time_us=5000000\n", b"progress=end\n"])
+                self.stderr = _Stream([])
+                self.returncode = 0
+
+            def kill(self):
+                self.returncode = -9
+
+            def wait(self, timeout=None):
+                return self.returncode
+
+        with mock.patch.object(mgr, "_fetch_hls_to_local", side_effect=fake_fetch), \
+             mock.patch.object(camera_backup.subprocess, "Popen", side_effect=lambda cmd, **kw: _FakeProc(cmd, **kw)), \
+             mock.patch.object(mgr.transfer.board, "record_ydkj_down", wraps=mgr.transfer.board.record_ydkj_down) as spy_down:
+            ts_path, _err = mgr._download(job, idx=0)
+        self.assertTrue(os.path.isfile(ts_path))
+        self.assertGreaterEqual(os.path.getsize(ts_path), 32 * 1024)
+        self.assertEqual(len(fetch_calls), 1)
+        fc = fetch_calls[0]
+        self.assertIn(".m3u8", fc["url"])
+        self.assertEqual(fc["max_seconds"], 0)
+        self.assertTrue(callable(fc["on_bytes"]) and callable(fc["on_progress"]) and callable(fc["check_abort"]))
+        self.assertEqual(spy_down.call_count, 2)
+        self.assertEqual(sum(c.args[0] for c in spy_down.call_args_list), 10240)
+        self.assertEqual(mgr.active[0]["bytes"], 10240)
+        self.assertGreaterEqual(float(mgr.active[0]["pct"]), 95.0)
+        hls_dirs = [f for f in os.listdir(mgr.tmp_dir) if f.startswith("_hls_dl_")]
+        self.assertEqual(hls_dirs, [], "成功封装后必须清理 _hls_dl_* 目录")
+        self.assertFalse(fc["work_dir"] in mgr._active_hls_dirs)
+        cmd = popen_cmds[-1]
+        self.assertEqual(cmd[cmd.index("-allowed_extensions") + 1], "ALL")
+        self.assertEqual(cmd[cmd.index("-extension_picky") + 1], "0")
+        self.assertIn(os.path.join(fc["work_dir"], "local.m3u8"), cmd)
+        self.assertEqual(cmd[cmd.index("-t") + 1], str((b - a) + 2 * 2 + 4))
+
+        # tmp_usage 递归统计 + cleanup_tmp 清理超龄孤儿 _hls_* 目录、保护活动目录
+        old_dir = Path(mgr.tmp_dir) / "_hls_old_crash"
+        old_dir.mkdir()
+        old_seg = old_dir / "seg_0000.ts"
+        old_seg.write_bytes(b"O" * 1000)
+        old_ts = time.time() - 4000
+        os.utime(old_seg, (old_ts, old_ts))
+        os.utime(old_dir, (old_ts, old_ts))
+        active_dir = Path(mgr.tmp_dir) / "_hls_active_test"
+        active_dir.mkdir()
+        (active_dir / "seg_0000.ts").write_bytes(b"A" * 500)
+        mgr._active_hls_dirs.add(os.path.abspath(str(active_dir)))
+        n_files, total_bytes = mgr.tmp_usage()
+        self.assertGreaterEqual(n_files, 2)
+        self.assertGreaterEqual(total_bytes, 1500)
+        res = mgr.cleanup_tmp(force=False)
+        self.assertFalse(old_dir.exists(), "超龄 _hls_* 孤儿目录必须被清理")
+        self.assertTrue(active_dir.exists(), "活动中的 _hls_* 目录不得被清理")
+        self.assertGreaterEqual(res["removed"], 1)
+        self.assertGreaterEqual(res["freed"], 1000)
+        res2 = mgr.cleanup_tmp(force=True)
+        self.assertTrue(active_dir.exists(), "force=True 也不得清理 _active_hls_dirs 中活动目录")
+        mgr._active_hls_dirs.discard(os.path.abspath(str(active_dir)))
+        mgr.cleanup_tmp(force=True)
+        self.assertFalse(active_dir.exists(), "移除登记后 force 清理应回收孤儿目录")
+
+    def test_task010_bitrate_estimate_tab2_consistency(self):
+        """TASK-010 E4：校准后 _bitrate_estimate/estimate_day 不被夜间历史反杀；Tab2 备注保留来源、表头有录像段数 tooltip。"""
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        import logging
+        from PySide6.QtWidgets import QApplication
+
+        GB = float(1 << 30)
+        yk = _FakeYdkjClient()
+        yk.get_devices = lambda force=False: [{"mac_id": "M1", "mac_name": "场地", "cloud_status": 1}]
+        mgr = camera_backup.CameraBackupManager(
+            data_dir=str(self.base / "bk_t10_cons"), yk=yk, transfer_engine=self.engine,
+            ffmpeg_getter=lambda: "fake_ffmpeg", log_cb=lambda _m: None,
+        )
+        day0, _day1 = mgr._day_range("2026-12-15")
+        night_bps = 0.09 * GB / 3600.0
+        mgr.state["done"][f"M1|{day0 + 3600}|{day0 + 3600 + 7200}"] = {
+            "bytes": int(night_bps * 7200), "cloud": "ok",
+        }
+        day_bps = 0.31 * GB / 3600.0
+        weighted_bps = 0.5 * (day_bps + night_bps)
+
+        with mock.patch.object(mgr, "_sample_one_camera_bps", return_value=(day_bps, "白天实测(30秒)", "")):
+            pr = mgr.probe_cameras_and_bitrate(sample_live=True, force_live=True)
+        self.assertTrue(pr["ok"])
+        pc = pr["per_camera"][0]
+        self.assertEqual(pc["source"], "昼夜加权实测(白天+夜间历史)")
+        self.assertAlmostEqual(pc["gb_per_hour"], 0.20, delta=0.01)
+        self.assertEqual(mgr._probed_per_src["M1"], "昼夜加权实测(白天+夜间历史)")
+        self.assertAlmostEqual(mgr._probed_avg_bps, weighted_bps, delta=2.0)
+        self.assertIn("昼夜加权实测", mgr._probed_bitrate_source)
+
+        bps_est, per_est, src_est = mgr._bitrate_estimate()
+        self.assertAlmostEqual(per_est["M1"], weighted_bps, delta=2.0)
+        self.assertAlmostEqual(bps_est, weighted_bps, delta=2.0)
+        self.assertNotAlmostEqual(per_est["M1"], night_bps, delta=10 * 1024)
+        self.assertEqual(src_est, mgr._probed_bitrate_source)
+        self.assertIn("昼夜加权", src_est)
+
+        yk.get_playback_channels = lambda mac, start, end: [
+            {"start_time": day0 + 10 * 3600, "end_time": day0 + 11 * 3600}
+        ]
+        est = mgr.estimate_day("2026-12-15")
+        self.assertTrue(est["ok"])
+        row = est["devices"][0]
+        self.assertEqual(row["bitrate_source"], "昼夜加权实测(白天+夜间历史)")
+        self.assertAlmostEqual(row["gb_per_hour"], 0.20, delta=0.01)
+        self.assertAlmostEqual(row["gb"], round(weighted_bps * 3600 / GB, 2), delta=0.02)
+        self.assertEqual(est["bitrate_source"], mgr._probed_bitrate_source)
+
+        # UI Tab2：录像段数 tooltip + 备注列保留码率来源
+        import app
+        qapp = QApplication.instance() or QApplication([])
+
+        class _YkOff:
+            def logged_in(self):
+                return False
+
+        class _Board:
+            def has_active_tasks(self):
+                return False
+
+        class _Tr:
+            def __init__(self):
+                self.board = _Board()
+
+            def release_scheduled_backups(self):
+                return 0
+
+        class _FakeMgr:
+            def __init__(self, base_dir):
+                self.devices_seen = {"cloud": 2, "total": 2}
+                self.tmp_dir = str(base_dir)
+                self.speed = {}
+                self.yk = _YkOff()
+                self.active = {}
+                self.transfer = _Tr()
+                self.cfg = {
+                    "retain_days": 3, "upload_schedule_enabled": False,
+                    "upload_start_hour": 0, "upload_end_hour": 8,
+                    "upload_workers": 2, "workers": 2, "tmp_max_gb": 5,
+                    "cache_max_gb": 10, "min_free_gb": 5,
+                    "speedtest_url": camera_backup.DEFAULT_CONFIG["speedtest_url"],
+                }
+
+            def get_config(self):
+                return dict(self.cfg)
+
+            def set_config(self, p):
+                self.cfg.update(p)
+                return dict(self.cfg)
+
+            def _bitrate_estimate(self):
+                return weighted_bps, {"M1": weighted_bps}, "逐台实测"
+
+            def estimate_day(self, ds):
+                return {
+                    "ok": True, "date": ds, "bitrate_source": "逐台实测（昼夜加权实测）",
+                    "devices": [
+                        {"name": "场地", "segments": 2, "duration": 3600, "gb_per_hour": 0.20,
+                         "gb": 0.20, "missing_gb": 0.0, "missing_slices": 0,
+                         "bitrate_source": "双时段白天实测(40秒)"},
+                        {"name": "后院", "segments": 1, "duration": 1800, "gb_per_hour": 0.20,
+                         "gb": 0.10, "missing_gb": 0.10, "missing_slices": 2,
+                         "bitrate_source": "昼夜加权实测(白天+夜间历史)"},
+                    ],
+                    "total": {"devices": 2, "duration": 5400, "gb": 0.30, "missing_gb": 0.10,
+                              "avg_gb_per_hour_per_cam": 0.20},
+                }
+
+        fm = _FakeMgr(self.base)
+        with mock.patch.object(app.QTimer, "singleShot"):
+            dlg = app.SmartRecommendDialog(None, fm, lambda: None)
+        dlg.show()
+        qapp.processEvents()
+        try:
+            tip = dlg.tbl_est.horizontalHeaderItem(1).toolTip()
+            self.assertIn("云端原始连续录制分段数", tip)
+            self.assertIn("摄像头重连、跨天切段", tip)
+            self.assertIn("30 分钟 MP4", tip)
+            dlg._start_day_estimate_query("2026-12-17")
+            deadline = time.time() + 3.0
+            while time.time() < deadline and dlg.tbl_est.rowCount() != 2:
+                qapp.processEvents()
+                time.sleep(0.02)
+            qapp.processEvents()
+            self.assertEqual(dlg.tbl_est.rowCount(), 2)
+            self.assertEqual(dlg.tbl_est.item(0, 6).text(), "已全部备份 · 双时段白天实测(40秒)")
+            self.assertEqual(dlg.tbl_est.item(1, 6).text(), "待备份 · 昼夜加权实测(白天+夜间历史)")
         finally:
             try:
                 dlg.close()
