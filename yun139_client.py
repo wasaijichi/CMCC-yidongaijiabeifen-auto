@@ -95,6 +95,18 @@ class TokenExpiredError(Yun139Error):
     """登录态失效，需要重新登录。"""
 
 
+def sanitize_log_text(text: str) -> str:
+    """日志脱敏：去掉 URL query（含 session/sign/token 等）并掩码 11 位大陆手机号。"""
+    s = str(text or "")
+    s = re.sub(r"(https?://[^\s?#]+)\?[^\s'\"<>)]*", r"\1?...", s)
+    s = re.sub(
+        r"(?<!\d)(1[3-9]\d{9})(?!\d)",
+        lambda m: m.group(1)[:3] + "****" + m.group(1)[-4:],
+        s,
+    )
+    return s
+
+
 def _md5_hex(s: str) -> str:
     return hashlib.md5(s.encode("utf-8")).hexdigest()
 
@@ -201,20 +213,47 @@ class Yun139Client:
 
     def __init__(self, authorization_b64: str, user_domain_id=None, on_token_refreshed=None):
         self._auth_lock = threading.RLock()
+        self._refresh_lock = threading.Lock()
+        self._host_lock = threading.Lock()
+        self._tls = threading.local()
         self.on_token_refreshed = on_token_refreshed
         self.authorization = authorization_b64  # 不含 "Basic " 前缀
         self.account, self.auth_token, self.expire_ms = parse_authorization(authorization_b64)
         self.user_domain_id = user_domain_id
         self._personal_host = None
-        self._session = requests.Session()
-        self._session.trust_env = False  # 强制直连：代理免疫
+        self._tls.session = self._build_session()
+
+    def _build_session(self) -> requests.Session:
+        sess = requests.Session()
+        sess.trust_env = False  # 强制直连：代理免疫
         retry = Retry(total=2, connect=2, read=2, backoff_factor=0.4,
                       status_forcelist=(429, 500, 502, 503, 504),
                       allowed_methods=frozenset(["GET", "PUT", "POST"]))
         adapter = HTTPAdapter(max_retries=retry, pool_connections=16, pool_maxsize=32)
-        self._session.mount("https://", adapter)
-        self._session.mount("http://", adapter)
-        self._session.headers["User-Agent"] = DEFAULT_UA
+        sess.mount("https://", adapter)
+        sess.mount("http://", adapter)
+        sess.headers["User-Agent"] = DEFAULT_UA
+        return sess
+
+    def _get_session(self) -> requests.Session:
+        """返回当前线程独立的 requests.Session（线程局部，避免并发共享 Session）。"""
+        if not hasattr(self, "_tls"):
+            self._tls = threading.local()
+        sess = getattr(self._tls, "session", None)
+        if sess is None:
+            sess = self._build_session()
+            self._tls.session = sess
+        return sess
+
+    @property
+    def _session(self) -> requests.Session:
+        return self._get_session()
+
+    @_session.setter
+    def _session(self, sess):
+        if not hasattr(self, "_tls"):
+            self._tls = threading.local()
+        self._tls.session = sess
 
     # ---------------- 基础请求 ----------------
 
@@ -226,9 +265,11 @@ class Yun139Client:
         ts = self._now_ts()
         rand_str = "".join(random.choices(string.ascii_letters + string.digits, k=16))
         sign = cal_sign(body_str, ts, rand_str)
+        with self._auth_lock:
+            authorization = self.authorization
         return {
             "Accept": "application/json, text/plain, */*",
-            "Authorization": "Basic " + self.authorization,
+            "Authorization": "Basic " + authorization,
             "Caller": "web",
             "Cms-Device": "default",
             "Mcloud-Channel": "1000101",
@@ -270,30 +311,32 @@ class Yun139Client:
         host = self._ensure_personal_host()
         body_str = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
         url = host + pathname
-        resp = self._session.post(url, headers=self._headers(body_str),
-                                  data=body_str.encode("utf-8"), timeout=timeout)
+        sess = self._get_session()
+        resp = sess.post(url, headers=self._headers(body_str),
+                         data=body_str.encode("utf-8"), timeout=timeout)
         if resp.status_code == 401:
             try:
                 self.refresh_token()
-                resp = self._session.post(url, headers=self._headers(body_str),
-                                          data=body_str.encode("utf-8"), timeout=timeout)
-            except Exception:
-                pass
+                resp = sess.post(url, headers=self._headers(body_str),
+                                 data=body_str.encode("utf-8"), timeout=timeout)
+            except Exception as exc:
+                log.warning("401 自动续期失败: %s", type(exc).__name__)
         return self._parse_json(resp)
 
     def user_post(self, pathname: str, payload: dict, timeout=DEFAULT_TIMEOUT) -> dict:
         """用户网关 POST（遇 HTTP 401 自动尝试续期替换一次再重试）。"""
         body_str = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
         url = HOST_USER + "/user" + pathname
-        resp = self._session.post(url, headers=self._headers(body_str),
-                                  data=body_str.encode("utf-8"), timeout=timeout)
+        sess = self._get_session()
+        resp = sess.post(url, headers=self._headers(body_str),
+                         data=body_str.encode("utf-8"), timeout=timeout)
         if resp.status_code == 401:
             try:
                 self.refresh_token()
-                resp = self._session.post(url, headers=self._headers(body_str),
-                                          data=body_str.encode("utf-8"), timeout=timeout)
-            except Exception:
-                pass
+                resp = sess.post(url, headers=self._headers(body_str),
+                                 data=body_str.encode("utf-8"), timeout=timeout)
+            except Exception as exc:
+                log.warning("401 自动续期失败: %s", type(exc).__name__)
         return self._parse_json(resp)
 
     @staticmethod
@@ -303,8 +346,14 @@ class Yun139Client:
         try:
             data = resp.json()
         except ValueError:
-            raise Yun139Error("HTTP", f"响应非 JSON（HTTP {resp.status_code}）: {resp.text[:200]}",
-                              resp.status_code)
+            try:
+                resp_len = len(resp.content or b"")
+            except Exception:
+                resp_len = 0
+            raise Yun139Error(
+                "HTTP", f"响应非 JSON（HTTP {resp.status_code}，响应长度 {resp_len} 字节）",
+                resp.status_code,
+            )
         return data
 
     def _check(self, res: dict, context: str) -> dict:
@@ -320,22 +369,32 @@ class Yun139Client:
         with self._auth_lock:
             if self._personal_host:
                 return self._personal_host
+        # 网络请求与解析放到锁外；用 _host_lock 做单飞，避免并发重复查询，也不阻塞 token 读写
+        with self._host_lock:
+            with self._auth_lock:
+                if self._personal_host:
+                    return self._personal_host
             data = self.user_post("/route/qryRoutePolicy", {
                 "userInfo": {"userDomainId": self.user_domain_id or ""},
                 "modAddrType": 1,
             })
             d = self._check(data, "qryRoutePolicy")
+            host = None
             for item in d.get("routePolicyList", []):
                 if item.get("modName") == "personal" and item.get("httpsUrl"):
-                    url = item["httpsUrl"].rstrip("/")
-                    if not url.endswith("/hcy"):
-                        url += "/hcy"
-                    self._personal_host = url
-                    log.info("personal host: %s", self._personal_host)
-                    return self._personal_host
-            # 兕底默认网关
-            self._personal_host = "https://personal-kd-njs.yun.139.com/hcy"
-            return self._personal_host
+                    host = item["httpsUrl"].rstrip("/")
+                    if not host.endswith("/hcy"):
+                        host += "/hcy"
+                    break
+            if not host:
+                # 兜底默认网关
+                host = "https://personal-kd-njs.yun.139.com/hcy"
+            with self._auth_lock:
+                if not self._personal_host:
+                    self._personal_host = host
+                result = self._personal_host
+            log.info("personal host: %s", result)
+            return result
 
     def set_router_info(self, router_list) -> bool:
         """直接用登录响应里的 routerInfo 设置 personal 网关。"""
@@ -345,35 +404,45 @@ class Yun139Client:
                     url = item["httpsUrl"].rstrip("/")
                     if not url.endswith("/hcy"):
                         url += "/hcy"
-                    self._personal_host = url
-                    log.info("personal host (from login): %s", self._personal_host)
+                    with self._auth_lock:
+                        self._personal_host = url
+                    log.info("personal host (from login): %s", url)
                     return True
         except Exception:
             pass
         return False
 
     def refresh_token(self):
-        """用旧 token 换新 token（caiyun AAS XML 接口）。"""
-        with self._auth_lock:
-            body = (f"<root><token>{self.auth_token}</token>"
-                    f"<account>{self.account}</account>"
+        """用旧 token 换新 token（caiyun AAS XML 接口）；网络与回调在 _auth_lock 外执行。"""
+        with self._refresh_lock:
+            with self._auth_lock:
+                old_token = self.auth_token
+                account = self.account
+            body = (f"<root><token>{old_token}</token>"
+                    f"<account>{account}</account>"
                     f"<clienttype>656</clienttype></root>")
-            resp = self._session.post(HOST_AAS_REFRESH, data=body,
-                                      headers={"Content-Type": "application/xml"},
-                                      timeout=20)
+            resp = self._get_session().post(
+                HOST_AAS_REFRESH, data=body,
+                headers={"Content-Type": "application/xml"},
+                timeout=20,
+            )
             m = re.search(r"<token>([^<]+)</token>", resp.text)
             if not m:
                 raise Yun139Error("REFRESH", "token 刷新失败（响应无 token）")
             new_token = m.group(1)
-            self.auth_token = new_token
-            self.authorization = build_authorization(self.account, new_token)
-            _, _, self.expire_ms = parse_authorization(self.authorization)
-            if callable(self.on_token_refreshed):
+            new_auth = build_authorization(account, new_token)
+            with self._auth_lock:
+                self.auth_token = new_token
+                self.authorization = new_auth
+                _, _, self.expire_ms = parse_authorization(new_auth)
+                cb = self.on_token_refreshed
+                cb_account = self.account
+            if callable(cb):
                 try:
-                    self.on_token_refreshed(self.account, self.authorization)
+                    cb(cb_account, new_auth)
                 except Exception as cb_exc:
                     log.warning("on_token_refreshed callback err: %s", cb_exc)
-            return self.authorization
+            return new_auth
 
     def token_days_left(self):
         if not self.expire_ms:
@@ -525,19 +594,19 @@ class Yun139Client:
     # ---------------- 下载 ----------------
 
     def download_range(self, url: str, start: int, length: int, timeout=60) -> bytes:
-        """按 Range 下载文件片段（网络抖动自动重试；200 响应流式取片防整载内存）。"""
+        """按 Range 下载文件片段（网络抖动自动重试；200 响应流式取片；任何出口关闭 resp）。"""
         last = None
         for attempt in range(3):
             if attempt:
                 time.sleep(min(4, 2 ** attempt))
+            resp = None
             try:
                 headers = {"Range": f"bytes={start}-{start + length - 1}"}
-                resp = self._session.get(url, headers=headers, timeout=timeout, stream=True)
+                resp = self._get_session().get(url, headers=headers, timeout=timeout, stream=True)
                 if resp.status_code not in (200, 206):
                     last = Yun139Error("DL", f"下载失败 HTTP {resp.status_code}", resp.status_code)
                     if resp.status_code >= 500 or resp.status_code == 429:
-                        continue  # 5xx/限流：退避重试
-                    resp.close()
+                        continue  # 5xx/限流：退避重试（finally 统一 close）
                     raise last
                 if resp.status_code == 200:
                     # 服务器不支持 Range：流式跳过 start 字节、只取 length 字节
@@ -555,13 +624,16 @@ class Yun139Client:
                         take = chunk[:need]
                         buf.extend(take)
                         need -= len(take)
-                    resp.close()
                     return bytes(buf)
-                content = resp.content
-                resp.close()
-                return content
+                return resp.content
             except requests.RequestException as exc:
                 last = exc
+            finally:
+                if resp is not None:
+                    try:
+                        resp.close()
+                    except Exception:
+                        pass
         raise last if last else Yun139Error("DL", "下载失败")
 
     # ---------------- 登录（网页版加密通道，协议已实测验证） ----------------
@@ -680,7 +752,13 @@ class Yun139Client:
                                   timeout=timeout,
                                   proxies={"http": None, "https": None})
         if resp.status_code != 200:
-            raise Yun139Error("LOGIN", f"HTTP {resp.status_code}: {resp.text[:200]}", resp.status_code)
+            try:
+                resp_len = len(resp.content or b"")
+            except Exception:
+                resp_len = 0
+            raise Yun139Error(
+                "LOGIN", f"HTTP {resp.status_code}（响应长度 {resp_len} 字节）", resp.status_code
+            )
         try:
             txt = resp.text.strip()
             if txt.startswith("{"):
@@ -688,7 +766,14 @@ class Yun139Client:
             plain = self._dec_login_body(txt).decode("utf-8", "replace")
             return json.loads(plain)
         except json.JSONDecodeError:
-            raise
+            try:
+                resp_len = len(resp.content or b"")
+            except Exception:
+                resp_len = 0
+            raise Yun139Error(
+                "LOGIN", f"登录响应非 JSON（HTTP {resp.status_code}，响应长度 {resp_len} 字节）",
+                resp.status_code,
+            )
         except Exception as exc:
             raise Yun139Error("LOGIN", f"登录响应解密失败: {exc}")
 

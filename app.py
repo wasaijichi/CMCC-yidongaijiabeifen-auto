@@ -5,7 +5,7 @@
 1. 移动云盘直传文件管理：目录浏览、批量文件/文件夹直传上传（SHA256 秒传 + 100MB/512MB 分片断点续传）、
    Range 断点下载、新建/重命名/移入回收站，全程无需挂载盘。
 2. 移动爱家监控视频自动直传备份（针对 3 天精确到秒过期深度优化）：
-   - 录完默认 15 分钟即刻抓取（留足 ~71.5 小时缓冲）；
+   - 录完默认 10 分钟即刻抓取（确保爱家云端已完全生成落盘，仍留足 ~71.8 小时缓冲）；
    - 两级解耦流水线：先抢救拉流转封装 MP4 落入本地防崩溃缓存池（pending_uploads/，默认上限 10GB），
      独立直传线程分片上传，仅拿到云盘 fileId 确认落云后才删本地缓存；
    - 软件崩溃/断电重启自动扫描缓存与续传账本，免重下、免重传已完成分片。
@@ -19,6 +19,7 @@ import io
 import logging
 import os
 import queue
+import subprocess
 import sys
 import threading
 import time
@@ -43,6 +44,8 @@ from PySide6.QtWidgets import (
     QInputDialog,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QMainWindow,
     QMenu,
     QMessageBox,
@@ -57,13 +60,20 @@ from PySide6.QtWidgets import (
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
+    QToolTip,
     QVBoxLayout,
     QWidget,
 )
 
 import token_store
 import web_login
-from camera_backup import CameraBackupManager, find_ffmpeg, recommend_cache_and_concurrency
+from dingtalk_notifier import DingTalkNotifier, render_daily_markdown
+from camera_backup import (
+    DEFAULT_CONFIG as BACKUP_DEFAULT_CONFIG,
+    CameraBackupManager,
+    find_ffmpeg,
+    recommend_cache_and_concurrency,
+)
 from direct_transfer import (
     DirectTransferEngine,
     MonthlyStats,
@@ -72,7 +82,7 @@ from direct_transfer import (
 from providers import PROVIDER_139
 from sf_icons import make_apple_brand_pixmap, sf_icon, sf_pixmap
 from ydkj_core import YdkjAccountPool, YdkjClient
-from yun139_client import Yun139Client, parse_web_cookie
+from yun139_client import Yun139Client, parse_web_cookie, sanitize_log_text
 
 try:
     import qrcode
@@ -80,7 +90,7 @@ except ImportError:
     qrcode = None
 
 APP_NAME = "移动爱家监控备份助手"
-APP_VERSION = "1.0.3"
+APP_VERSION = "1.0.4"
 GITHUB_REPO_URL = "https://github.com/wasaijichi/CMCC-yidongaijiabeifen-auto"
 GITHUB_AUTHOR = "Wasaijichi"
 AVAILABLE_DRIVES = [chr(c) for c in range(ord("M"), ord("Z") + 1)]
@@ -89,7 +99,7 @@ QR_TTL = 60
 # ---------- 数据、缓存与日志（默认固定在软件当前目录 data/） ----------
 DATA_DIR = token_store.APP_DIR
 LOG_DIR = DATA_DIR / "logs"
-for _d in (DATA_DIR, LOG_DIR, DATA_DIR / "pending_uploads", DATA_DIR / "archive_tmp"):
+for _d in (DATA_DIR, LOG_DIR, DATA_DIR / "pending_uploads", DATA_DIR / "archive_tmp", DATA_DIR / "failed_uploads"):
     _d.mkdir(parents=True, exist_ok=True)
 _UI_LOG_QUEUE: queue.Queue = queue.Queue(maxsize=1000)
 
@@ -1153,8 +1163,9 @@ class BackupSettingsDialog(QDialog):
         self.on_saved = on_saved
         self.setWindowTitle("监控备份与缓存设置")
         self.setWindowFlags(self.windowFlags() | Qt.MSWindowsFixedSizeDialogHint)
-        self.setFixedSize(580, 470)
+        self.setFixedSize(600, 560)
         cfg = backup_mgr.get_config()
+        default_speedtest_url = str(BACKUP_DEFAULT_CONFIG.get("speedtest_url") or "")
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(16, 14, 16, 14)
@@ -1174,6 +1185,7 @@ class BackupSettingsDialog(QDialog):
         self.ed_root = QLineEdit(str(cfg.get("cloud_root_dir") or "摄像头回放"))
         self.sp_retain = self._spin(cfg.get("retain_days", 3), 1, 30, " 天（摄像头云存有效期）")
         self.sp_cache = self._spin(cfg.get("cache_max_gb", 10), 2, 200, " GB（本地防崩溃缓存上限）")
+        self.sp_tmp_max = self._spin(cfg.get("tmp_max_gb", 5), 1, 50, " GB（拉流封装临时上限，转完即删）")
         self.sp_free = self._spin(cfg.get("min_free_gb", 5), 1, 1024, " GB（磁盘低于此值停拉流）")
         self.sp_keep = self._spin(cfg.get("cloud_keep_days", 30), 0, 365, " 天（0 = 永不自动删除）")
 
@@ -1183,15 +1195,27 @@ class BackupSettingsDialog(QDialog):
         row_tmp.addWidget(self.ed_tmp, 1)
         row_tmp.addWidget(_btn("浏览...", "", self._pick_tmp_dir))
 
+        row_speedtest = QHBoxLayout()
+        self.ed_speedtest_url = QLineEdit(str(cfg.get("speedtest_url") or default_speedtest_url))
+        self.ed_speedtest_url.setPlaceholderText(f"默认：{default_speedtest_url}")
+        row_speedtest.addWidget(self.ed_speedtest_url, 1)
+        row_speedtest.addWidget(_btn("恢复默认", "", self._reset_speedtest_url))
+
         fs.addRow("云盘保存根目录：", self.ed_root)
         fs.addRow("摄像头云存期：", self.sp_retain)
         fs.addRow("防崩溃缓存上限：", self.sp_cache)
+        fs.addRow("拉流临时缓存：", self.sp_tmp_max)
         fs.addRow("磁盘最小保留：", self.sp_free)
         fs.addRow("云端录像保留：", self.sp_keep)
+        fs.addRow("下载测速链接：", row_speedtest)
         fs.addRow("拉流临时目录：", row_tmp)
         ls.addLayout(fs)
 
-        tip_s = QLabel("说明：切片前后已内置固定 2 秒重叠防丢秒；拉流临时上限会自动联动并发路数与磁盘底线，无需手动折腾。")
+        tip_s = QLabel(
+            "说明：防崩溃待传缓存（pending_uploads）是已封装完成、等待上传到云盘的录像上限；"
+            "拉流临时缓存（archive_tmp）是拉流/转封装过程中的临时 .ts/.mp4 上限，转完即移入待传缓存并清理；"
+            "切片前后固定 2 秒重叠防丢秒。"
+        )
         tip_s.setWordWrap(True)
         tip_s.setStyleSheet("color:#6E6E73; font-size:11px; padding-top:4px;")
         ls.addWidget(tip_s)
@@ -1252,7 +1276,7 @@ class BackupSettingsDialog(QDialog):
         fc = QFormLayout(self.grp_cont)
         fc.setContentsMargins(12, 12, 12, 10)
         fc.setSpacing(8)
-        self.sp_safe = self._spin(cfg.get("safe_minutes", 5), 2, 1440, " 分钟（录完即抓，推荐 5）")
+        self.sp_safe = self._spin(cfg.get("safe_minutes", 10), 2, 1440, " 分钟（等待云端落盘，推荐 10）")
         self.sp_scan = self._spin(cfg.get("scan_min", 3), 1, 1440, " 分钟（自动巡检，推荐 3）")
         fc.addRow("录完等待安全期：", self.sp_safe)
         fc.addRow("自动巡检周期：", self.sp_scan)
@@ -1331,6 +1355,9 @@ class BackupSettingsDialog(QDialog):
         if d:
             self.ed_tmp.setText(d)
 
+    def _reset_speedtest_url(self):
+        self.ed_speedtest_url.setText(str(BACKUP_DEFAULT_CONFIG.get("speedtest_url") or ""))
+
     @staticmethod
     def _spin(val: int, lo: int, hi: int, suffix: str) -> QSpinBox:
         sp = QSpinBox()
@@ -1353,9 +1380,10 @@ class BackupSettingsDialog(QDialog):
             "upload_limit_mbs": round(float(self.sp_upload_limit.value()), 2),
             "scan_min": self.sp_scan.value(),
             "cache_max_gb": self.sp_cache.value(),
-            "tmp_max_gb": max(4, min(12, workers_n * 2 + 1)),
+            "tmp_max_gb": self.sp_tmp_max.value(),
             "min_free_gb": self.sp_free.value(),
             "cloud_keep_days": self.sp_keep.value(),
+            "speedtest_url": self.ed_speedtest_url.text().strip(),
             "day_hour": self.sp_day_hr.value(),
             "tmp_dir": self.ed_tmp.text().strip(),
             "day_auto": self.chk_day_auto.isChecked(),
@@ -1390,10 +1418,13 @@ class SmartRecommendDialog(QDialog):
         self.bridge = _UiBridge(self)
         self._last_rec: Optional[dict] = None
         self._last_est: Optional[dict] = None
+        self._per_camera: list[dict] = []
+        self._probed_count = 0
+        self._total_gb_day = 0.0
         self._closed = False
         self.setWindowTitle("一键智能推荐设置 & 全摄像头单日容量预测")
         self.setWindowFlags(self.windowFlags() | Qt.MSWindowsFixedSizeDialogHint)
-        self.setFixedSize(800, 600)
+        self.setFixedSize(940, 600)
 
         cfg = backup_mgr.get_config()
         self._upload_workers = max(1, min(4, int(cfg.get("upload_workers", 2) or 2)))
@@ -1464,9 +1495,11 @@ class SmartRecommendDialog(QDialog):
         self.cmb_unit.setToolTip("切换带宽输入单位")
         self.btn_run_spd = _btn("实测云盘真实网速", "primary", self._run_speedtest_inline, "bolt")
         self.btn_run_spd.setMinimumWidth(132)
+        self.btn_speed_src = _btn("测速源", "", self._edit_speedtest_url)
+        self.btn_speed_src.setToolTip("查看或自定义下载测速链接（留空恢复默认）")
         self.lbl_conv = QLabel("")
         self.lbl_conv.setStyleSheet("font-size:11px; color:#6E6E73;")
-        self.lbl_conv.setMinimumWidth(96)
+        self.lbl_conv.setMinimumWidth(190)
         bw_row.addWidget(lbl_down)
         bw_row.addWidget(self.sp_down)
         bw_row.addWidget(lbl_up)
@@ -1474,6 +1507,7 @@ class SmartRecommendDialog(QDialog):
         bw_row.addWidget(self.lbl_conv)
         bw_row.addWidget(self.cmb_unit)
         bw_row.addWidget(self.btn_run_spd)
+        bw_row.addWidget(self.btn_speed_src)
         bw_row.addStretch(1)
         lr.addLayout(bw_row)
 
@@ -1670,7 +1704,8 @@ class SmartRecommendDialog(QDialog):
 
     def _refresh_probe_banner(self, probing: bool = False, err: str = ""):
         if probing:
-            self.lbl_cam_probe.setText("正在从移动爱家读取云存摄像头数量并实测真实码率...")
+            total = max(1, int(self._detected_cams or 1))
+            self.lbl_cam_probe.setText(f"正在逐台实测摄像头真实码率 (0/{total})...")
             return
         if err:
             self.lbl_cam_probe.setText(f"自动读取失败（{err[:60]}），暂按 {self._detected_cams} 台 · {self._detected_gbh:.2f} GB/h 估算")
@@ -1678,15 +1713,55 @@ class SmartRecommendDialog(QDialog):
         if not self.mgr.yk.logged_in():
             self.lbl_cam_probe.setText("尚未登录移动爱家账号，暂按 1 台估算；登录后将自动读取真实台数与码率")
             return
-        banner = (
-            f"已自动读取移动爱家：{self._detected_cams} 台云存摄像头 · 平均码率 {self._detected_gbh:.2f} GB/小时/台"
-            f"（约 {self._detected_kbps:.0f} KB/s · {self._detected_src}）"
-        )
+        if self._per_camera:
+            top = max(self._per_camera, key=lambda x: float(x.get("gb_per_hour") or 0))
+            banner = (
+                f"已实测 {self._probed_count}/{self._detected_cams} 台云存摄像头 · "
+                f"合计约 {self._total_gb_day:.1f} GB/天"
+                f"（均 {self._detected_gbh:.2f} GB/h/台 · 最高 {top.get('name') or '-'} {float(top.get('gb_per_hour') or 0):.2f} GB/h）"
+            )
+        else:
+            banner = (
+                f"已自动读取移动爱家：{self._detected_cams} 台云存摄像头 · 平均码率 {self._detected_gbh:.2f} GB/小时/台"
+                f"（约 {self._detected_kbps:.0f} KB/s · {self._detected_src}）"
+            )
         if self._detected_gbh < 0.15 and "历史归档" in (self._detected_src or ""):
             banner += "\n（当前样本偏低，若为夜间静态画面，白天高峰码率通常高 2~3 倍，建议缓存适当留余量）"
         self.lbl_cam_probe.setText(banner)
 
+    def _on_probe_progress(self, done: int, total: int, name: str = ""):
+        if self._closed:
+            return
+        suffix = f" · {name}" if name else ""
+        self.lbl_cam_probe.setText(
+            f"正在逐台实测摄像头真实码率 ({int(done)}/{int(total)}){suffix}..."
+        )
+
+    def _fill_est_table_from_probe(self):
+        if not self._per_camera:
+            return
+        rows = self._per_camera
+        self.tbl_est.setRowCount(len(rows))
+        for i, r in enumerate(rows):
+            vals = [
+                r.get("name") or "",
+                "-",
+                "-",
+                f"{float(r.get('gb_per_hour') or 0):.2f} GB/h ({float(r.get('kbps') or 0):.0f} KB/s)",
+                f"{float(r.get('gb_per_day') or 0):.2f} GB",
+                "-",
+                str(r.get("source") or ""),
+            ]
+            for c, v in enumerate(vals):
+                self.tbl_est.setItem(i, c, QTableWidgetItem(v))
+        self.lbl_est_total.setText(
+            f"逐台实测 {self._probed_count}/{self._detected_cams} 台 · 合计约 {self._total_gb_day:.1f} GB/天"
+            "（可点击上方「实测预测单日空间」按日期查询精确录像时长与占用）"
+        )
+
     def _auto_probe_cameras(self):
+        if self._closed:
+            return
         if not self.mgr.yk.logged_in():
             self._refresh_probe_banner()
             QMessageBox.information(self, "提示", "请先在主界面第 ① 步登录移动爱家账号，再自动读取摄像头数量与码率")
@@ -1695,9 +1770,14 @@ class SmartRecommendDialog(QDialog):
         self.btn_auto_read.setText("读取中...")
         self._refresh_probe_banner(probing=True)
 
+        def _progress(done, total, name=""):
+            if self._closed:
+                return
+            self.bridge.call(lambda d=done, t=total, n=name: self._on_probe_progress(d, t, n))
+
         def _work():
             try:
-                res = self.mgr.probe_cameras_and_bitrate(sample_live=True)
+                res = self.mgr.probe_cameras_and_bitrate(sample_live=True, progress_cb=_progress)
             except Exception as exc:
                 res = {"ok": False, "msg": str(exc)}
 
@@ -1713,14 +1793,55 @@ class SmartRecommendDialog(QDialog):
                 self._detected_gbh = float(res.get("gb_per_hour") or 0.45)
                 self._detected_kbps = float(res.get("kbps") or 134.0)
                 self._detected_src = str(res.get("bitrate_source") or "自动实测")
+                self._per_camera = list(res.get("per_camera") or [])
+                self._probed_count = int(res.get("probed_count") or 0)
+                self._total_gb_day = float(
+                    res.get("total_gb_per_day")
+                    or sum(float(x.get("gb_per_day") or 0) for x in self._per_camera)
+                )
                 self._refresh_probe_banner()
+                self._fill_est_table_from_probe()
                 self._recalc()
 
             self.bridge.call(_done)
 
         threading.Thread(target=_work, daemon=True).start()
 
+    def _edit_speedtest_url(self):
+        default_url = str(BACKUP_DEFAULT_CONFIG.get("speedtest_url") or "")
+        cur = default_url
+        try:
+            cfg = self.mgr.get_config()
+            cur = str(cfg.get("speedtest_url") or default_url)
+        except Exception:
+            pass
+        text, ok = QInputDialog.getText(
+            self,
+            "测速源设置",
+            f"下载测速链接（必须以 http:// 或 https:// 开头；留空恢复默认）：\n默认：{default_url}",
+            text=cur,
+        )
+        if not ok:
+            return
+        try:
+            self.mgr.set_config({"speedtest_url": text.strip()})
+        except Exception as exc:
+            QMessageBox.warning(self, "测速链接无效", str(exc))
+            return
+        self.lbl_speed_note.setText("测速源已更新" + ("（已恢复默认）" if not text.strip() else ""))
+        self.lbl_speed_note.setVisible(True)
+
     def _run_speedtest_inline(self):
+        active_bg = False
+        try:
+            board = getattr(self.mgr.transfer, "board", None)
+            if board is not None and hasattr(board, "has_active_tasks") and board.has_active_tasks():
+                active_bg = True
+            active_map = getattr(self.mgr, "active", None)
+            if isinstance(active_map, dict) and len(active_map) > 0:
+                active_bg = True
+        except Exception:
+            active_bg = False
         self.btn_run_spd.setEnabled(False)
         self.btn_run_spd.setText("测速中...")
 
@@ -1740,7 +1861,10 @@ class SmartRecommendDialog(QDialog):
                 u = sp.get("up")
                 if d or u:
                     self._set_speed_inputs(d, u)
-                    self.lbl_speed_note.setText("已更新最新实测")
+                    note = "已更新最新实测"
+                    if active_bg:
+                        note += "（测速期间后台有活跃任务，实际空闲带宽可能更高）"
+                    self.lbl_speed_note.setText(note)
                     self.lbl_speed_note.setVisible(True)
                     self._recalc()
                 else:
@@ -1921,11 +2045,12 @@ class SmartRecommendDialog(QDialog):
         self.lbl_card_limit_val.setText(f"{float(rec.get('upload_limit_mbs', 0)):.1f} MB/s")
         self.lbl_card_limit_sub.setText("预留25%防云电脑卡顿")
 
-        up_workers = max(1, min(4, int(self._upload_workers or 2)))
+        up_workers = max(1, min(4, int(rec.get("upload_workers") or self._upload_workers or 2)))
+        self._upload_workers = up_workers
         self.lbl_detail.setText(
             "点击下方「应用全部推荐设置」后将自动调整：\n"
             f"• 拉流并发：{rec['workers']} 路 · 上传并发：{up_workers} 路"
-            f"（每片 30 分钟，录完 5 分钟抓，前后重叠 2 秒）\n"
+            f"（每片 30 分钟，录完 {rec['safe_minutes']} 分钟抓，前后重叠 2 秒）\n"
             f"• 上传限速：{rec.get('upload_limit_mbs', 0)} MB/s · 拉流临时缓存：{rec['tmp_max_gb']} GB · "
             f"防崩溃待传缓存：{rec['cache_max_gb']} GB · 磁盘保留：{rec['min_free_gb']} GB"
         )
@@ -1945,7 +2070,7 @@ class SmartRecommendDialog(QDialog):
                 {
                     "retain_days": self.sp_retain.value(),
                     "workers": r["workers"],
-                    "upload_workers": self._upload_workers,
+                    "upload_workers": r.get("upload_workers", self._upload_workers),
                     "slice_min": r["slice_min"],
                     "safe_minutes": r["safe_minutes"],
                     "overlap_sec": 2,
@@ -1969,7 +2094,7 @@ class SmartRecommendDialog(QDialog):
             self,
             "一键推荐配置已生效",
             f"已全部写入并立即生效：\n"
-            f"• 拉流并发：{r['workers']} 路 · 上传并发：{self._upload_workers} 路（30分钟切片 / 5分钟安全期 / 2秒重叠）\n"
+            f"• 拉流并发：{r['workers']} 路 · 上传并发：{r.get('upload_workers', self._upload_workers)} 路（30分钟切片 / {r['safe_minutes']}分钟安全期 / 2秒重叠）\n"
             f"• 上传限速：{r.get('upload_limit_mbs', 0)} MB/s（预留约 25% 上行给云电脑远程桌面）\n"
             f"• 拉流临时缓存：{r['tmp_max_gb']} GB\n"
             f"• 崩溃保护待传缓存池：{r['cache_max_gb']} GB\n"
@@ -1983,6 +2108,470 @@ BandwidthCalculatorDialog = SmartRecommendDialog
 
 
 # ---------- 主窗口 ----------
+
+# ---------- 上传记录：24h 半小时覆盖时间轴 ----------
+
+TIMELINE_COLORS = {
+    "ok": "#34C759",
+    "recovered": "#00A8E8",
+    "pending": "#007AFF",
+    "fail": "#FF3B30",
+    "empty": "#E5E5EA",
+}
+TIMELINE_LABELS = {
+    "ok": "正常落云",
+    "recovered": "补传成功",
+    "pending": "上传中/待传",
+    "fail": "失败",
+    "empty": "未到时段/无记录",
+}
+
+
+class Timeline24hBar(QWidget):
+    """48 格半小时圆角色块条，支持悬浮 tooltip 显示具体半小时时段与状态。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.cells = ["empty"] * 48
+        self.setMinimumHeight(18)
+        self.setMaximumHeight(24)
+        self.setMinimumWidth(220)
+        self.setMouseTracking(True)
+        self.setToolTip("24 小时逐半小时上传覆盖轴")
+
+    def set_cells(self, cells):
+        vals = list(cells or [])[:48]
+        while len(vals) < 48:
+            vals.append("empty")
+        self.cells = vals
+        self.update()
+
+    set_data = set_cells
+
+    def _cell_index(self, x: float) -> int:
+        w = max(1, self.width())
+        return max(0, min(47, int(x * 48 / float(w))))
+
+    @staticmethod
+    def _cell_tooltip(idx: int, status: str) -> str:
+        start_min = idx * 30
+        end_min = start_min + 30
+        sh, sm = divmod(start_min, 60)
+        eh, em = divmod(end_min, 60)
+        if eh == 24:
+            end_txt = "24:00"
+        else:
+            end_txt = f"{eh:02d}:{em:02d}"
+        return f"{sh:02d}:{sm:02d}–{end_txt} · {TIMELINE_LABELS.get(status, status)}"
+
+    def mouseMoveEvent(self, event):
+        try:
+            pos = event.position() if hasattr(event, "position") else event.pos()
+            x = pos.x()
+            idx = self._cell_index(x)
+            status = self.cells[idx] if idx < len(self.cells) else "empty"
+            tip = self._cell_tooltip(idx, status)
+            self.setToolTip(tip)
+            gpos = event.globalPosition().toPoint() if hasattr(event, "globalPosition") else event.globalPos()
+            QToolTip.showText(gpos, tip, self)
+        except Exception:
+            pass
+        super().mouseMoveEvent(event)
+
+    def paintEvent(self, _event):
+        p = QPainter(self)
+        try:
+            p.setRenderHint(QPainter.Antialiasing)
+            w = max(1, self.width())
+            h = max(1, self.height())
+            gap = 2
+            cell_w = max(1.0, (w - gap * 47) / 48.0)
+            p.setPen(Qt.NoPen)
+            for i in range(48):
+                st = self.cells[i] if i < len(self.cells) else "empty"
+                p.setBrush(QColor(TIMELINE_COLORS.get(st, TIMELINE_COLORS["empty"])))
+                x = int(round(i * (cell_w + gap)))
+                p.drawRoundedRect(x, 2, max(1, int(cell_w)), max(1, h - 4), 3, 3)
+        finally:
+            p.end()
+
+
+# ---------- 弹窗 5：钉钉机器人推送设置 ----------
+
+class DingTalkSettingsDialog(QDialog):
+    """钉钉机器人连接、分类策略与卡片预览（固定 680×595，三标签页无裁切）。"""
+
+    def __init__(self, parent, notifier: DingTalkNotifier, on_saved=None,
+                 report_provider=None, sys_status_provider=None):
+        super().__init__(parent)
+        self.notifier = notifier
+        self.on_saved = on_saved
+        self._report_provider = report_provider or getattr(notifier, "report_provider", None)
+        self._sys_status_provider = sys_status_provider or getattr(notifier, "sys_status_provider", None)
+        self._test_bridge = _UiBridge(self)
+        self._last_test_result = None
+        self.setWindowTitle("钉钉推送设置")
+        self.setWindowFlags(self.windowFlags() | Qt.MSWindowsFixedSizeDialogHint)
+        self.setFixedSize(680, 595)
+        cfg = notifier.get_config()
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setSpacing(10)
+
+        # 顶栏：总开关 + 上次推送状态胶囊
+        top_row = QHBoxLayout()
+        self.chk_enabled = QCheckBox("开启钉钉机器人推送")
+        self.chk_enabled.setStyleSheet("font-weight:700; font-size:13px; color:#1D1D1F;")
+        self.chk_enabled.setChecked(bool(cfg.get("enabled")))
+        top_row.addWidget(self.chk_enabled)
+        top_row.addStretch()
+        self.lbl_push_state = QLabel(self._last_push_state_text())
+        self.lbl_push_state.setStyleSheet(
+            "background:#F2F8FF; color:#0066D6; border:1px solid #D6E8FF; "
+            "border-radius:10px; padding:3px 10px; font-size:11px; font-weight:600;"
+        )
+        top_row.addWidget(self.lbl_push_state)
+        lay.addLayout(top_row)
+
+        self.tabs = QTabWidget()
+        self.tabs.setDocumentMode(True)
+        lay.addWidget(self.tabs, 1)
+
+        # ---- Tab 1：机器人连接与安全 ----
+        t1 = QWidget()
+        l1 = QVBoxLayout(t1)
+        l1.setContentsMargins(14, 14, 14, 10)
+        l1.setSpacing(10)
+        f1 = QFormLayout()
+        f1.setSpacing(10)
+        self.ed_webhook = QLineEdit(str(cfg.get("webhook_url") or ""))
+        self.ed_webhook.setPlaceholderText("https://oapi.dingtalk.com/robot/send?access_token=...")
+        f1.addRow("Webhook 地址：", self.ed_webhook)
+
+        sec_row = QHBoxLayout()
+        self.ed_secret = QLineEdit(str(cfg.get("secret") or ""))
+        self.ed_secret.setEchoMode(QLineEdit.Password)
+        self.ed_secret.setPlaceholderText("钉钉加签密钥（SEC...，未开启加签可留空）")
+        self.btn_toggle_secret = _btn("显示", "", self._toggle_secret)
+        sec_row.addWidget(self.ed_secret, 1)
+        sec_row.addWidget(self.btn_toggle_secret)
+        f1.addRow("加签密钥 Secret：", sec_row)
+
+        self.ed_keyword = QLineEdit(str(cfg.get("keyword") if cfg.get("keyword") is not None else "监控备份"))
+        self.ed_keyword.setPlaceholderText("自定义关键词（如：监控备份）")
+        f1.addRow("自定义关键词：", self.ed_keyword)
+        l1.addLayout(f1)
+        sec_tip = QLabel(
+            "安全说明：\n"
+            "• Webhook 地址与 Secret 仅保存在本机便携目录 data\\dingtalk_config.json，不会写入日志或推送历史；\n"
+            "• 非空 Secret 将按钉钉官方 timestamp + HMAC-SHA256 算法自动加签；\n"
+            "• 若使用自定义关键词安全设置，程序会在标题缺少该词时自动补齐 [关键词]；\n"
+            "• 推送历史与日志中的 access_token、secret、手机号均会自动脱敏。"
+        )
+        sec_tip.setWordWrap(True)
+        sec_tip.setStyleSheet(
+            "background:#F5F5F7; border:1px solid #E5E5EA; border-radius:8px; "
+            "padding:10px 12px; color:#6E6E73; font-size:11.5px;"
+        )
+        l1.addWidget(sec_tip)
+        l1.addStretch()
+        self.tabs.addTab(t1, "1. 机器人连接与安全")
+
+        # ---- Tab 2：分类推送策略与免打扰 ----
+        t2 = QWidget()
+        l2 = QVBoxLayout(t2)
+        l2.setContentsMargins(12, 10, 12, 8)
+        l2.setSpacing(7)
+
+        g1 = QGroupBox("① 定时汇总日报")
+        q1 = QVBoxLayout(g1)
+        q1.setContentsMargins(10, 8, 10, 8)
+        q1.setSpacing(6)
+        r1 = QHBoxLayout()
+        self.chk_daily_enabled = QCheckBox("启用")
+        self.chk_daily_enabled.setChecked(bool(cfg.get("daily_enabled", True)))
+        self.sp_daily_hour = QSpinBox()
+        self.sp_daily_hour.setRange(0, 23)
+        self.sp_daily_hour.setValue(int(cfg.get("daily_hour", 8) or 0))
+        self.sp_daily_hour.setSuffix(" 时")
+        self.sp_daily_minute = QSpinBox()
+        self.sp_daily_minute.setRange(0, 59)
+        self.sp_daily_minute.setValue(int(cfg.get("daily_minute", 30) or 0))
+        self.sp_daily_minute.setSuffix(" 分")
+        self.cmb_daily_scope = QComboBox()
+        self.cmb_daily_scope.addItem("昨天（yesterday）", "yesterday")
+        self.cmb_daily_scope.addItem("今天（today）", "today")
+        idx_scope = self.cmb_daily_scope.findData(str(cfg.get("daily_scope") or "yesterday"))
+        self.cmb_daily_scope.setCurrentIndex(max(0, idx_scope))
+        r1.addWidget(self.chk_daily_enabled)
+        r1.addWidget(QLabel("每天"))
+        r1.addWidget(self.sp_daily_hour)
+        r1.addWidget(self.sp_daily_minute)
+        r1.addWidget(self.cmb_daily_scope)
+        r1.addStretch()
+        q1.addLayout(r1)
+        r1b = QHBoxLayout()
+        self.chk_daily_inc_cameras = QCheckBox("摄像头汇总")
+        self.chk_daily_inc_cameras.setChecked(bool(cfg.get("daily_include_cameras", True)))
+        self.chk_daily_inc_failures = QCheckBox("失败明细")
+        self.chk_daily_inc_failures.setChecked(bool(cfg.get("daily_include_failures", True)))
+        self.chk_daily_inc_system = QCheckBox("系统状态")
+        self.chk_daily_inc_system.setChecked(bool(cfg.get("daily_include_system", True)))
+        r1b.addWidget(QLabel("日报附加："))
+        r1b.addWidget(self.chk_daily_inc_cameras)
+        r1b.addWidget(self.chk_daily_inc_failures)
+        r1b.addWidget(self.chk_daily_inc_system)
+        r1b.addStretch()
+        q1.addLayout(r1b)
+        l2.addWidget(g1)
+
+        g2 = QGroupBox("② 失败与异常告警")
+        q2 = QVBoxLayout(g2)
+        q2.setContentsMargins(10, 8, 10, 8)
+        q2.setSpacing(6)
+        r2 = QHBoxLayout()
+        self.chk_fail_pull = QCheckBox("拉流失败")
+        self.chk_fail_pull.setChecked(bool(cfg.get("fail_pull_enabled", True)))
+        self.chk_fail_upload = QCheckBox("上传失败")
+        self.chk_fail_upload.setChecked(bool(cfg.get("fail_upload_enabled", True)))
+        self.chk_fail_verify = QCheckBox("云端校验失败")
+        self.chk_fail_verify.setChecked(bool(cfg.get("fail_verify_enabled", True)))
+        r2.addWidget(self.chk_fail_pull)
+        r2.addWidget(self.chk_fail_upload)
+        r2.addWidget(self.chk_fail_verify)
+        r2.addStretch()
+        q2.addLayout(r2)
+        r2b = QHBoxLayout()
+        self.sp_fail_merge = QSpinBox()
+        self.sp_fail_merge.setRange(1, 60)
+        self.sp_fail_merge.setValue(int(cfg.get("fail_merge_minutes", 5) or 5))
+        self.sp_fail_merge.setSuffix(" 分钟合并窗口")
+        self.sp_fail_threshold = QSpinBox()
+        self.sp_fail_threshold.setRange(1, 20)
+        self.sp_fail_threshold.setValue(int(cfg.get("fail_threshold", 2) or 2))
+        self.sp_fail_threshold.setSuffix(" 次失败后合并推送")
+        r2b.addWidget(QLabel("防刷屏："))
+        r2b.addWidget(self.sp_fail_merge)
+        r2b.addWidget(self.sp_fail_threshold)
+        r2b.addStretch()
+        q2.addLayout(r2b)
+        l2.addWidget(g2)
+
+        g3 = QGroupBox("③ 系统紧急告警（穿透免打扰）")
+        q3 = QVBoxLayout(g3)
+        q3.setContentsMargins(10, 8, 10, 8)
+        q3.setSpacing(6)
+        r3 = QHBoxLayout()
+        self.chk_urgent_auth = QCheckBox("登录态过期")
+        self.chk_urgent_auth.setChecked(bool(cfg.get("urgent_auth_enabled", True)))
+        self.chk_urgent_disk = QCheckBox("磁盘不足")
+        self.chk_urgent_disk.setChecked(bool(cfg.get("urgent_disk_enabled", True)))
+        self.chk_urgent_cache = QCheckBox("缓存≥85%")
+        self.chk_urgent_cache.setChecked(bool(cfg.get("urgent_cache_enabled", True)))
+        r3.addWidget(QLabel("紧急类型："))
+        r3.addWidget(self.chk_urgent_auth)
+        r3.addWidget(self.chk_urgent_disk)
+        r3.addWidget(self.chk_urgent_cache)
+        r3.addStretch()
+        q3.addLayout(r3)
+        r3b = QHBoxLayout()
+        self.ed_at_mobiles = QLineEdit(str(cfg.get("at_mobiles") or ""))
+        self.ed_at_mobiles.setPlaceholderText("逗号分隔手机号，如 138****8000,139****9000")
+        self.chk_at_all = QCheckBox("@所有人")
+        self.chk_at_all.setChecked(bool(cfg.get("at_all")))
+        r3b.addWidget(QLabel("@成员："))
+        r3b.addWidget(self.ed_at_mobiles, 1)
+        r3b.addWidget(self.chk_at_all)
+        q3.addLayout(r3b)
+        l2.addWidget(g3)
+
+        g4 = QGroupBox("④ 成功事件与夜间免打扰")
+        q4 = QVBoxLayout(g4)
+        q4.setContentsMargins(10, 8, 10, 8)
+        q4.setSpacing(6)
+        r4 = QHBoxLayout()
+        self.chk_ok_cold = QCheckBox("整日冷备份完成")
+        self.chk_ok_cold.setChecked(bool(cfg.get("ok_cold_done_enabled", True)))
+        self.chk_ok_recovery = QCheckBox("崩溃续传补齐")
+        self.chk_ok_recovery.setChecked(bool(cfg.get("ok_recovery_done_enabled", True)))
+        self.chk_ok_slice = QCheckBox("单片落云（默认关闭）")
+        self.chk_ok_slice.setChecked(bool(cfg.get("ok_each_slice_enabled", False)))
+        r4.addWidget(QLabel("成功通知："))
+        r4.addWidget(self.chk_ok_cold)
+        r4.addWidget(self.chk_ok_recovery)
+        r4.addWidget(self.chk_ok_slice)
+        r4.addStretch()
+        q4.addLayout(r4)
+        r4b = QHBoxLayout()
+        self.chk_quiet_enabled = QCheckBox("开启夜间免打扰")
+        self.chk_quiet_enabled.setChecked(bool(cfg.get("quiet_enabled", True)))
+        self.sp_quiet_start = QSpinBox()
+        self.sp_quiet_start.setRange(0, 23)
+        self.sp_quiet_start.setValue(int(cfg.get("quiet_start_hour", 23) or 0))
+        self.sp_quiet_end = QSpinBox()
+        self.sp_quiet_end.setRange(0, 23)
+        self.sp_quiet_end.setValue(int(cfg.get("quiet_end_hour", 7) or 0))
+        r4b.addWidget(self.chk_quiet_enabled)
+        r4b.addWidget(QLabel("从"))
+        r4b.addWidget(self.sp_quiet_start)
+        r4b.addWidget(QLabel("点 至"))
+        r4b.addWidget(self.sp_quiet_end)
+        r4b.addWidget(QLabel("点（支持跨午夜）"))
+        r4b.addStretch()
+        q4.addLayout(r4b)
+        l2.addWidget(g4)
+        l2.addStretch()
+        self.tabs.addTab(t2, "2. 分类推送策略与免打扰")
+
+        # ---- Tab 3：钉钉卡片消息预览 ----
+        t3 = QWidget()
+        l3 = QVBoxLayout(t3)
+        l3.setContentsMargins(14, 12, 14, 10)
+        l3.setSpacing(8)
+        lbl_pv = QLabel("当前真实当日日报 Markdown 预览（与实际推送共用同一套模板）")
+        lbl_pv.setStyleSheet("font-size:12px; font-weight:600; color:#1D1D1F;")
+        l3.addWidget(lbl_pv)
+        self.txt_preview = QPlainTextEdit()
+        self.txt_preview.setReadOnly(True)
+        self.txt_preview.setStyleSheet(
+            "background:#FFFFFF; border:1px solid #E5E5EA; border-radius:8px; "
+            "font-family:Consolas,'Microsoft YaHei UI',monospace; font-size:12px; color:#1D1D1F;"
+        )
+        l3.addWidget(self.txt_preview, 1)
+        self.tabs.addTab(t3, "3. 钉钉卡片消息预览")
+        self.tabs.currentChanged.connect(lambda _i: self._update_preview())
+
+        row_btn = QHBoxLayout()
+        self.btn_test = _btn("发送测试消息", "soft", self._send_test, "upload")
+        row_btn.addWidget(self.btn_test)
+        row_btn.addStretch()
+        self.btn_cancel = _btn("取消", "", self.reject)
+        self.btn_save = _btn("保存设置", "primary", self._save, "check")
+        row_btn.addWidget(self.btn_cancel)
+        row_btn.addWidget(self.btn_save)
+        lay.addLayout(row_btn)
+
+        self._update_preview()
+
+    def _last_push_state_text(self) -> str:
+        try:
+            st = self.notifier.status()
+            lr = st.get("last_result") or {}
+            if lr:
+                if lr.get("ok"):
+                    return "上次推送：成功"
+                return f"上次推送：失败（{lr.get('errcode') or '-'}）"
+            last_day = st.get("last_daily_sent_day") or ""
+            return f"上次推送：日报 {last_day}" if last_day else "上次推送：暂无记录"
+        except Exception:
+            return "上次推送：暂无记录"
+
+    def _toggle_secret(self):
+        if self.ed_secret.echoMode() == QLineEdit.Password:
+            self.ed_secret.setEchoMode(QLineEdit.Normal)
+            self.btn_toggle_secret.setText("隐藏")
+        else:
+            self.ed_secret.setEchoMode(QLineEdit.Password)
+            self.btn_toggle_secret.setText("显示")
+
+    def _collect_config(self) -> dict:
+        return {
+            "enabled": self.chk_enabled.isChecked(),
+            "webhook_url": self.ed_webhook.text().strip(),
+            "secret": self.ed_secret.text().strip(),
+            "keyword": self.ed_keyword.text().strip(),
+            "daily_enabled": self.chk_daily_enabled.isChecked(),
+            "daily_hour": self.sp_daily_hour.value(),
+            "daily_minute": self.sp_daily_minute.value(),
+            "daily_scope": self.cmb_daily_scope.currentData() or "yesterday",
+            "daily_include_cameras": self.chk_daily_inc_cameras.isChecked(),
+            "daily_include_failures": self.chk_daily_inc_failures.isChecked(),
+            "daily_include_system": self.chk_daily_inc_system.isChecked(),
+            "fail_pull_enabled": self.chk_fail_pull.isChecked(),
+            "fail_upload_enabled": self.chk_fail_upload.isChecked(),
+            "fail_verify_enabled": self.chk_fail_verify.isChecked(),
+            "fail_merge_minutes": self.sp_fail_merge.value(),
+            "fail_threshold": self.sp_fail_threshold.value(),
+            "urgent_auth_enabled": self.chk_urgent_auth.isChecked(),
+            "urgent_disk_enabled": self.chk_urgent_disk.isChecked(),
+            "urgent_cache_enabled": self.chk_urgent_cache.isChecked(),
+            "at_mobiles": self.ed_at_mobiles.text().strip(),
+            "at_all": self.chk_at_all.isChecked(),
+            "ok_cold_done_enabled": self.chk_ok_cold.isChecked(),
+            "ok_recovery_done_enabled": self.chk_ok_recovery.isChecked(),
+            "ok_each_slice_enabled": self.chk_ok_slice.isChecked(),
+            "quiet_enabled": self.chk_quiet_enabled.isChecked(),
+            "quiet_start_hour": self.sp_quiet_start.value(),
+            "quiet_end_hour": self.sp_quiet_end.value(),
+        }
+
+    def _update_preview(self):
+        try:
+            date = time.strftime("%Y-%m-%d")
+            report = {}
+            if callable(self._report_provider):
+                try:
+                    report = self._report_provider(date) or {}
+                except Exception:
+                    report = {}
+            if not report:
+                report = {"date": date, "kpi": {}, "per_camera": [], "records": []}
+            sys_st = {}
+            if callable(self._sys_status_provider):
+                try:
+                    sys_st = self._sys_status_provider() or {}
+                except Exception:
+                    sys_st = {}
+            _title, md = render_daily_markdown(report, sys_st)
+            self.txt_preview.setPlainText(md)
+        except Exception:
+            self.txt_preview.setPlainText("暂无可用日报数据")
+
+    def _send_test(self):
+        self.btn_test.setEnabled(False)
+        self.btn_test.setText("发送中...")
+
+        def _work():
+            try:
+                res = self.notifier.send_test()
+            except Exception as exc:
+                res = {"ok": False, "errcode": -1, "errmsg": str(exc)}
+            self._last_test_result = res
+            self._test_bridge.call(lambda r=res: self._on_test_done(r))
+
+        threading.Thread(target=_work, daemon=True, name="dingtalk-test").start()
+
+    def _on_test_done(self, res: dict):
+        self.btn_test.setEnabled(True)
+        self.btn_test.setText("发送测试消息")
+        self.lbl_push_state.setText(self._last_push_state_text())
+        try:
+            if res.get("ok"):
+                QMessageBox.information(self, "测试成功", "钉钉测试消息已发送成功（errcode=0）")
+            else:
+                QMessageBox.warning(
+                    self, "测试失败",
+                    f"钉钉测试消息发送失败：errcode={res.get('errcode')}\n{res.get('errmsg') or ''}",
+                )
+        except Exception:
+            pass
+
+    def _save(self):
+        cfg = self._collect_config()
+        try:
+            self.notifier.save_config(cfg)
+        except Exception as exc:
+            QMessageBox.critical(self, "保存失败", str(exc))
+            return
+        self.lbl_push_state.setText(self._last_push_state_text())
+        if callable(self.on_saved):
+            try:
+                self.on_saved()
+            except Exception:
+                pass
+        self.accept()
+
 
 class MainWindow(QMainWindow):
     def __init__(self, guard: Optional[InstanceGuard] = None):
@@ -1999,6 +2588,7 @@ class MainWindow(QMainWindow):
         # 核心引擎
         self.data_dir = str(DATA_DIR)
         os.makedirs(self.data_dir, exist_ok=True)
+        os.makedirs(os.path.join(self.data_dir, "failed_uploads"), exist_ok=True)
         self.clients: dict[str, Yun139Client] = {}
         self.mounts: dict[str, dict] = {}
         self._mount_lock = threading.Lock()
@@ -2015,13 +2605,28 @@ class MainWindow(QMainWindow):
             log_cb=lambda m: log.info("%s", m),
         )
         self.yk = YdkjAccountPool(state_file=os.path.join(self.data_dir, "ydkj_state.json"))
+        self.notifier = DingTalkNotifier(
+            data_dir=self.data_dir,
+            log_cb=lambda m: log.info("%s", m),
+            auto_start=False,
+        )
         self.backup = CameraBackupManager(
             data_dir=self.data_dir,
             yk=self.yk,
             transfer_engine=self.transfer,
             ffmpeg_getter=find_ffmpeg,
             log_cb=lambda m: log.info("%s", m),
+            notifier=self.notifier,
         )
+        self.notifier.report_provider = self.backup.get_daily_upload_report
+        self.notifier.sys_status_provider = self.backup.get_system_status
+        self._ur_date = time.strftime("%Y-%m-%d")
+        self._ur_report: dict = {}
+        self._ur_status_filter = "全部"
+        self._ur_fail_filter = "全部"
+        self._ur_dt_cat_filter = ""
+        self._ur_cam_filter = ""
+        self._ur_last_refresh = 0.0
 
         # 文件浏览器状态
         self._browser_account = ""
@@ -2073,7 +2678,7 @@ class MainWindow(QMainWindow):
                     cli.set_router_info(item["router_info"])
                 new_map[phone] = cli
             except Exception as exc:
-                log.warning("初始化移动云盘账号 %s 失败: %s", phone, exc)
+                log.warning("初始化移动云盘账号 %s 失败: %s", sanitize_log_text(phone), exc)
         self.clients = new_map
         if self._browser_account not in self.clients:
             self._browser_account = next(iter(self.clients.keys()), "")
@@ -2113,9 +2718,9 @@ class MainWindow(QMainWindow):
                         new_auth = cli.refresh_token()
                         token_store.update_account_token(acc, new_auth)
                         self.backup.cloud_auth_lost = False
-                        log.info("[auth] 移动云盘账号 %s Token 已自动续期并替换落盘", acc)
+                        log.info("[auth] 移动云盘账号 %s Token 已自动续期并替换落盘", sanitize_log_text(acc))
                 except Exception as exc:
-                    log.warning("[auth] 移动云盘账号 %s 续期失败: %s", acc, exc)
+                    log.warning("[auth] 移动云盘账号 %s 续期失败: %s", sanitize_log_text(acc), exc)
             for _ in range(900):
                 if self._stop_all:
                     return
@@ -2158,10 +2763,11 @@ class MainWindow(QMainWindow):
         slay.addLayout(brand_row)
 
         self._nav_btns: list[QPushButton] = []
-        self._nav_icon_names = ["cloud", "camera", "transfer", "drive", "person"]
+        self._nav_icon_names = ["cloud", "camera", "calendar", "transfer", "drive", "person"]
         nav_defs = [
             ("云盘文件", "cloud"),
             ("监控备份", "camera"),
+            ("上传记录", "calendar"),
             ("传输队列", "transfer"),
             ("本地挂载", "drive"),
             ("账号与日志", "person"),
@@ -2248,6 +2854,7 @@ class MainWindow(QMainWindow):
 
         self.stack.addWidget(self._build_page_files())
         self.stack.addWidget(self._build_page_backup())
+        self.stack.addWidget(self._build_page_upload_records())
         self.stack.addWidget(self._build_page_transfers())
         self.stack.addWidget(self._build_page_mount())
         self.stack.addWidget(self._build_page_accounts())
@@ -2265,9 +2872,13 @@ class MainWindow(QMainWindow):
         elif idx == 1:
             self._sync_account_combos()
             self._refresh_backup_ui()
+        elif idx == 2:
+            self._refresh_upload_records_ui(force=True)
         elif idx == 3:
-            self._refresh_mount_cards()
+            self._refresh_transfers_ui(update_sidebar=False)
         elif idx == 4:
+            self._refresh_mount_cards()
+        elif idx == 5:
             self._refresh_accounts_table()
 
     # ---------- 页面 0：云盘文件直传 ----------
@@ -2453,7 +3064,7 @@ class MainWindow(QMainWindow):
         fid, cpath = self._current_cloud_dir()
         for fp in paths:
             self.transfer.enqueue_upload_file(fp, cpath, account=client.account, parent_id=fid, scope="normal")
-        self._switch_page(2)
+        self._switch_page(3)
 
     def _action_upload_folder(self):
         client = self.get_cloud_client(self._browser_account)
@@ -2468,7 +3079,7 @@ class MainWindow(QMainWindow):
         if n == 0:
             QMessageBox.information(self, "提示", "所选文件夹为空")
             return
-        self._switch_page(2)
+        self._switch_page(3)
 
     def _action_download_selected(self):
         client = self.get_cloud_client(self._browser_account)
@@ -2496,7 +3107,7 @@ class MainWindow(QMainWindow):
                         cloud_path=f"{cpath.rstrip('/')}/{it['name']}",
                         account=client.account,
                     )
-            self.bridge.call(lambda: self._switch_page(2))
+            self.bridge.call(lambda: self._switch_page(3))
 
         threading.Thread(target=_work, daemon=True).start()
 
@@ -2983,6 +3594,12 @@ class MainWindow(QMainWindow):
                     st_txt, st_color = "秒传", "#248A3D"
                 else:
                     st_txt, st_color = "已落云", "#248A3D"
+            elif st == "recovered":
+                st_txt, st_color = "续传成功", "#00A8E8"
+            elif st == "pull_fail":
+                st_txt, st_color = "拉流失败", "#D70015"
+            elif st == "up_fail":
+                st_txt, st_color = "上传失败", "#D70015"
             elif st == "fail":
                 st_txt, st_color = "失败", "#D70015"
             elif st == "deleted":
@@ -3085,7 +3702,7 @@ class MainWindow(QMainWindow):
             self.btn_mode_action.setProperty("variant", "soft")
             self.btn_mode_action.setIcon(sf_icon("calendar", color="#007AFF", size=14))
         else:
-            sm = int(cfg.get("safe_minutes", 5) or 5)
+            sm = int(cfg.get("safe_minutes", 10) or 10)
             sc = int(cfg.get("scan_min", 3) or 3)
             self.lbl_mode_desc.setText(
                 f"连续归档：录像结束 {sm} 分钟即抓入本地防崩溃缓存，每 {sc} 分钟巡检补漏，最老优先防过期"
@@ -3375,6 +3992,840 @@ class MainWindow(QMainWindow):
                 tbl.setItem(i, 6, it_st)
                 tbl.setItem(i, 7, QTableWidgetItem(r["error"] or r["note"] or r["cloud_path"]))
 
+    # ---------- 页面 2：上传记录与日报中心 ----------
+
+    def _build_page_upload_records(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(20, 18, 20, 18)
+        lay.setSpacing(10)
+
+        # 顶栏：标题 + 日期切换 + 立即推日报 + 钉钉设置
+        hdr = QHBoxLayout()
+        hdr.setSpacing(8)
+        title_col = QVBoxLayout()
+        title_col.setSpacing(1)
+        self.ur_lbl_title = QLabel("上传记录与日报中心")
+        self.ur_lbl_title.setStyleSheet("font-size:18px; font-weight:700; color:#1D1D1F;")
+        ur_sub = QLabel("4 大视图 · 24h 覆盖轴 · 失败待补 · 钉钉推送")
+        ur_sub.setStyleSheet("font-size:11px; color:#6E6E73;")
+        title_col.addWidget(self.ur_lbl_title)
+        title_col.addWidget(ur_sub)
+        hdr.addLayout(title_col)
+        hdr.addStretch()
+        self.btn_ur_prev = _btn("◀ 前一天", "", self._ur_prev_day)
+        self.cmb_ur_date = QComboBox()
+        self.cmb_ur_date.setMinimumWidth(125)
+        self.cmb_ur_date.currentTextChanged.connect(self._ur_on_date_changed)
+        self.btn_ur_next = _btn("后一天 ▶", "", self._ur_next_day)
+        self.btn_ur_push_daily = _btn("立即推日报", "soft", self._ur_push_daily, "upload")
+        self.btn_ur_dingtalk = _btn("钉钉推送设置", "", self._ur_open_dingtalk_settings, "sliders")
+        hdr.addWidget(self.btn_ur_prev)
+        hdr.addWidget(self.cmb_ur_date)
+        hdr.addWidget(self.btn_ur_next)
+        hdr.addSpacing(6)
+        hdr.addWidget(self.btn_ur_push_daily)
+        hdr.addWidget(self.btn_ur_dingtalk)
+        lay.addLayout(hdr)
+
+        # 5 张 KPI 指标卡
+        kpi_row = QHBoxLayout()
+        kpi_row.setSpacing(8)
+
+        def _kpi_card(title: str, accent: str):
+            card = _make_card()
+            v = QVBoxLayout(card)
+            v.setContentsMargins(12, 10, 12, 10)
+            v.setSpacing(3)
+            t = QLabel(title)
+            t.setStyleSheet("font-size:11px; color:#6E6E73; font-weight:600;")
+            val = QLabel("0")
+            val.setStyleSheet(f"font-size:20px; font-weight:700; color:{accent};")
+            v.addWidget(t)
+            v.addWidget(val)
+            return card, val
+
+        c_exp, self.lbl_ur_kpi_expected = _kpi_card("当日应传切片", "#1D1D1F")
+        c_ok, self.lbl_ur_kpi_ok = _kpi_card("正常落云", "#34C759")
+        c_rec, self.lbl_ur_kpi_recovered = _kpi_card("续传 / 补传成功", "#00A8E8")
+        c_pen, self.lbl_ur_kpi_pending = _kpi_card("缓存待传 / 进行中", "#007AFF")
+        c_fail, self.lbl_ur_kpi_fail = _kpi_card("失败待补（未解决）", "#FF3B30")
+        self.btn_ur_retry_day = _btn("一键重传", "danger", self._ur_retry_day, "refresh")
+        c_fail.layout().addWidget(self.btn_ur_retry_day)
+        self.ur_kpi_labels = [self.lbl_ur_kpi_expected, self.lbl_ur_kpi_ok, self.lbl_ur_kpi_recovered,
+                              self.lbl_ur_kpi_pending, self.lbl_ur_kpi_fail]
+        for c in (c_exp, c_ok, c_rec, c_pen, c_fail):
+            kpi_row.addWidget(c, 1)
+        lay.addLayout(kpi_row)
+
+        # 4 个分段式子视图
+        self.ur_tabs = QTabWidget()
+        self.ur_tabs.setDocumentMode(True)
+        self.ur_tabs.currentChanged.connect(lambda _i: self._ur_update_failed_center())
+        lay.addWidget(self.ur_tabs, 1)
+
+        # ---- 视图 1：按摄像头汇总（24h 覆盖轴） ----
+        v1 = QWidget()
+        lv1 = QVBoxLayout(v1)
+        lv1.setContentsMargins(10, 10, 10, 8)
+        lv1.setSpacing(8)
+        bar1 = QHBoxLayout()
+        bar1.setSpacing(10)
+        for txt, col in (("正常落云", "#34C759"), ("补传成功", "#00A8E8"), ("上传中/待传", "#007AFF"),
+                         ("失败", "#FF3B30"), ("未到时段", "#E5E5EA")):
+            dot = QLabel("■")
+            dot.setStyleSheet(f"color:{col}; font-size:12px;")
+            lb = QLabel(txt)
+            lb.setStyleSheet("color:#6E6E73; font-size:11px;")
+            bar1.addWidget(dot)
+            bar1.addWidget(lb)
+        bar1.addStretch()
+        self.chk_ur_only_issue = QCheckBox("仅看有失败/缺片")
+        self.chk_ur_only_issue.toggled.connect(lambda _v: self._ur_render_camera_table())
+        self.btn_ur_export_csv = _btn("导出日报 CSV", "soft", self._ur_export_csv)
+        bar1.addWidget(self.chk_ur_only_issue)
+        bar1.addWidget(self.btn_ur_export_csv)
+        lv1.addLayout(bar1)
+        self.tbl_ur_cameras = QTableWidget()
+        _style_table(
+            self.tbl_ur_cameras,
+            ["摄像头", "应传", "正常", "补传", "待传", "失败", "完成率", "24h覆盖轴", "操作"],
+            stretch_cols=(0, 7),
+        )
+        self.tbl_ur_cameras.horizontalHeader().setSectionResizeMode(8, QHeaderView.Fixed)
+        self.tbl_ur_cameras.setColumnWidth(8, 120)
+        self.tbl_ur_cameras.setMinimumHeight(180)
+        self.tbl_ur_cameras.cellDoubleClicked.connect(self._ur_on_camera_double_click)
+        lv1.addWidget(self.tbl_ur_cameras, 1)
+        self.ur_tabs.addTab(v1, "1. 按摄像头汇总（24h覆盖轴）")
+
+        # ---- 视图 2：逐片上传流水（多维筛选） ----
+        v2 = QWidget()
+        lv2 = QHBoxLayout(v2)
+        lv2.setContentsMargins(10, 10, 10, 8)
+        lv2.setSpacing(10)
+        self.list_ur_cams = QListWidget()
+        self.list_ur_cams.setFixedWidth(168)
+        self.list_ur_cams.currentItemChanged.connect(self._ur_on_camera_list_changed)
+        lv2.addWidget(self.list_ur_cams)
+        rv2 = QVBoxLayout()
+        rv2.setSpacing(7)
+        filters = QVBoxLayout()
+        filters.setSpacing(6)
+        st_row = QHBoxLayout()
+        st_row.setSpacing(5)
+        st_row.addWidget(QLabel("状态："))
+        self.ur_status_btns = {}
+        for label in ("全部", "正常落云", "续传补传", "缓存待传", "拉流失败", "上传失败"):
+            b = QPushButton(label)
+            b.setCheckable(True)
+            b.setProperty("variant", "soft" if label != "全部" else "primary")
+            b.setStyleSheet("font-size:11px; padding:4px 9px;")
+            b.clicked.connect(lambda _c=False, lb=label: self._ur_set_status_filter(lb))
+            self.ur_status_btns[label] = b
+            st_row.addWidget(b)
+        self.ur_status_btns["全部"].setChecked(True)
+        st_row.addStretch()
+        filters.addLayout(st_row)
+        flt_row = QHBoxLayout()
+        flt_row.setSpacing(6)
+        self.cmb_ur_source = QComboBox()
+        self.cmb_ur_source.addItem("全部来源", "")
+        self.cmb_ur_source.addItem("连续归档", "continuous")
+        self.cmb_ur_source.addItem("整日冷备", "cold")
+        self.cmb_ur_source.addItem("紧急抢救", "rescue")
+        self.cmb_ur_source.addItem("崩溃恢复", "recovered")
+        self.cmb_ur_source.currentIndexChanged.connect(lambda _i: self._ur_apply_filters())
+        self.cmb_ur_notify = QComboBox()
+        self.cmb_ur_notify.addItem("全部钉钉状态", "")
+        self.cmb_ur_notify.addItem("已推送", "yes")
+        self.cmb_ur_notify.addItem("未推送", "no")
+        self.cmb_ur_notify.currentIndexChanged.connect(lambda _i: self._ur_apply_filters())
+        self.ed_ur_search = QLineEdit()
+        self.ed_ur_search.setPlaceholderText("搜索摄像头 / 时段 / 路径 / 失败原因...")
+        self.ed_ur_search.textChanged.connect(lambda _t: self._ur_apply_filters())
+        self.btn_ur_export_filtered = _btn("导出筛选 CSV", "soft", self._ur_export_filtered_csv)
+        flt_row.addWidget(self.cmb_ur_source)
+        flt_row.addWidget(self.cmb_ur_notify)
+        flt_row.addWidget(self.ed_ur_search, 1)
+        flt_row.addWidget(self.btn_ur_export_filtered)
+        filters.addLayout(flt_row)
+        rv2.addLayout(filters)
+        self.tbl_ur_records = QTableWidget()
+        _style_table(
+            self.tbl_ur_records,
+            ["时间", "摄像头", "录像时段", "来源", "状态", "大小", "钉钉", "操作"],
+            stretch_cols=(1, 2),
+        )
+        self.tbl_ur_records.horizontalHeader().setSectionResizeMode(7, QHeaderView.Fixed)
+        self.tbl_ur_records.setColumnWidth(7, 156)
+        self.tbl_ur_records.setMinimumHeight(170)
+        rv2.addWidget(self.tbl_ur_records, 1)
+        lv2.addLayout(rv2, 1)
+        self.ur_tabs.addTab(v2, "2. 逐片上传流水（多维筛选）")
+
+        # ---- 视图 3：失败与异常中心 ----
+        v3 = QWidget()
+        lv3 = QVBoxLayout(v3)
+        lv3.setContentsMargins(10, 10, 10, 8)
+        lv3.setSpacing(8)
+        banner = QFrame()
+        banner.setObjectName("AlertBanner")
+        bl = QHBoxLayout(banner)
+        bl.setContentsMargins(12, 9, 12, 9)
+        bl.setSpacing(8)
+        self.lbl_ur_failed_banner = QLabel("独立失败待补目录：data\\failed_uploads\\（0 个 MP4 · 0 B）")
+        self.lbl_ur_failed_banner.setStyleSheet("color:#D70015; font-size:12px; font-weight:700;")
+        bl.addWidget(self.lbl_ur_failed_banner, 1)
+        self.btn_ur_open_failed_dir = _btn("打开失败待补目录", "soft", self._ur_open_failed_dir, "folder")
+        self.btn_ur_retry_all = _btn("一键重传全部失败", "danger", self._ur_retry_all_failed, "refresh")
+        bl.addWidget(self.btn_ur_open_failed_dir)
+        bl.addWidget(self.btn_ur_retry_all)
+        lv3.addWidget(banner)
+        fb_row = QHBoxLayout()
+        fb_row.setSpacing(5)
+        fb_row.addWidget(QLabel("故障类型："))
+        self.ur_fail_btns = {}
+        for label in ("全部", "拉流失败", "上传失败", "云端校验失败"):
+            b = QPushButton(label)
+            b.setCheckable(True)
+            b.setStyleSheet("font-size:11px; padding:4px 9px;")
+            b.clicked.connect(lambda _c=False, lb=label: self._ur_set_fail_filter(lb))
+            self.ur_fail_btns[label] = b
+            fb_row.addWidget(b)
+        self.ur_fail_btns["全部"].setChecked(True)
+        fb_row.addStretch()
+        self.btn_ur_push_fail_dingtalk = _btn("推送失败清单到钉钉", "soft", self._ur_push_failures_dingtalk, "upload")
+        fb_row.addWidget(self.btn_ur_push_fail_dingtalk)
+        lv3.addLayout(fb_row)
+        self.tbl_ur_failed = QTableWidget()
+        _style_table(
+            self.tbl_ur_failed,
+            ["时间", "摄像头", "录像时段", "故障类型", "失败原因", "本地路径", "钉钉", "操作"],
+            stretch_cols=(1, 4, 5),
+        )
+        self.tbl_ur_failed.horizontalHeader().setSectionResizeMode(7, QHeaderView.Fixed)
+        self.tbl_ur_failed.setColumnWidth(7, 120)
+        self.tbl_ur_failed.setMinimumHeight(160)
+        lv3.addWidget(self.tbl_ur_failed, 1)
+        self.ur_tabs.addTab(v3, "3. 失败与异常中心")
+
+        # ---- 视图 4：钉钉推送历史 ----
+        v4 = QWidget()
+        lv4 = QVBoxLayout(v4)
+        lv4.setContentsMargins(10, 10, 10, 8)
+        lv4.setSpacing(8)
+        dt_row = QHBoxLayout()
+        dt_row.setSpacing(5)
+        self.lbl_ur_dt_status = QLabel("限流 0/18 条/分 · 夜间免打扰：--")
+        self.lbl_ur_dt_status.setStyleSheet(
+            "background:#F5F5F7; border:1px solid #E5E5EA; border-radius:8px; "
+            "padding:5px 10px; color:#6E6E73; font-size:11px;"
+        )
+        dt_row.addWidget(self.lbl_ur_dt_status, 1)
+        self.ur_dt_cat_btns = {}
+        for label, cat in (("全部", ""), ("日报", "daily"), ("失败告警", "fail_alert"),
+                           ("紧急告警", "urgent"), ("成功事件", "ok_ev"), ("测试", "test")):
+            b = QPushButton(label)
+            b.setCheckable(True)
+            b.setStyleSheet("font-size:11px; padding:4px 8px;")
+            b.clicked.connect(lambda _c=False, ct=cat, lb=label: self._ur_set_dt_cat(ct, lb))
+            self.ur_dt_cat_btns[cat] = b
+            dt_row.addWidget(b)
+        self.ur_dt_cat_btns[""].setChecked(True)
+        lv4.addLayout(dt_row)
+        self.tbl_ur_dt_history = QTableWidget()
+        _style_table(
+            self.tbl_ur_dt_history,
+            ["时间", "分类", "标题", "状态", "说明", "操作"],
+            stretch_cols=(2, 4),
+        )
+        self.tbl_ur_dt_history.horizontalHeader().setSectionResizeMode(5, QHeaderView.Fixed)
+        self.tbl_ur_dt_history.setColumnWidth(5, 120)
+        self.tbl_ur_dt_history.setMinimumHeight(170)
+        lv4.addWidget(self.tbl_ur_dt_history, 1)
+        self.ur_tabs.addTab(v4, "4. 钉钉推送历史")
+
+        self._ur_build_complete = True
+        return page
+
+    def _ur_build_complete_check(self) -> bool:
+        return bool(getattr(self, "_ur_build_complete", False))
+
+    def _ur_refresh_date_combo(self, dates: list[str], current: str):
+        self.cmb_ur_date.blockSignals(True)
+        try:
+            self.cmb_ur_date.clear()
+            vals = list(dates or [])
+            if current and current not in vals:
+                vals.insert(0, current)
+            for d in vals:
+                self.cmb_ur_date.addItem(d)
+            idx = self.cmb_ur_date.findText(current)
+            if idx >= 0:
+                self.cmb_ur_date.setCurrentIndex(idx)
+        finally:
+            self.cmb_ur_date.blockSignals(False)
+
+    def _ur_on_date_changed(self, text: str):
+        if not text or not self._ur_build_complete_check():
+            return
+        self._ur_date = text
+        self._refresh_upload_records_ui(force=True)
+
+    def _ur_prev_day(self):
+        try:
+            t = time.strptime(self._ur_date, "%Y-%m-%d")
+            days = time.strftime("%Y-%m-%d", time.localtime(time.mktime(t) - 86400))
+        except Exception:
+            days = time.strftime("%Y-%m-%d")
+        self._ur_date = days
+        self._ur_refresh_date_combo(self.backup.list_available_record_dates(), days)
+        self._refresh_upload_records_ui(force=True)
+
+    def _ur_next_day(self):
+        try:
+            t = time.strptime(self._ur_date, "%Y-%m-%d")
+            days = time.strftime("%Y-%m-%d", time.localtime(time.mktime(t) + 86400))
+        except Exception:
+            days = time.strftime("%Y-%m-%d")
+        if days > time.strftime("%Y-%m-%d"):
+            days = time.strftime("%Y-%m-%d")
+        self._ur_date = days
+        self._ur_refresh_date_combo(self.backup.list_available_record_dates(), days)
+        self._refresh_upload_records_ui(force=True)
+
+    def _ur_set_date(self, date_str: str):
+        self._ur_date = str(date_str or time.strftime("%Y-%m-%d"))
+        self._ur_refresh_date_combo(self.backup.list_available_record_dates(), self._ur_date)
+        self._refresh_upload_records_ui(force=True)
+
+    def _refresh_upload_records_ui(self, light: bool = False, force: bool = False):
+        if not hasattr(self, "ur_tabs"):
+            return
+        now = time.time()
+        if light and not force and (now - float(self._ur_last_refresh or 0.0)) < 3.0:
+            return
+        self._ur_last_refresh = now
+        try:
+            report = self.backup.get_daily_upload_report(self._ur_date)
+        except Exception as exc:
+            log.warning("刷新上传记录失败: %s", exc)
+            report = {
+                "date": self._ur_date, "available_dates": [self._ur_date],
+                "kpi": {}, "per_camera": [], "records": [],
+                "failed_folder": {"path": os.path.join(self.data_dir, "failed_uploads"), "file_count": 0, "total_bytes": 0},
+            }
+        self._ur_report = report
+        dates = report.get("available_dates") or self.backup.list_available_record_dates()
+        self._ur_refresh_date_combo(dates, self._ur_date)
+        k = report.get("kpi") or {}
+        self.lbl_ur_kpi_expected.setText(str(int(k.get("expected") or 0)))
+        self.lbl_ur_kpi_ok.setText(str(int(k.get("ok") or 0)))
+        self.lbl_ur_kpi_recovered.setText(str(int(k.get("recovered") or 0)))
+        self.lbl_ur_kpi_pending.setText(str(int(k.get("pending") or 0)))
+        self.lbl_ur_kpi_fail.setText(str(int(k.get("total_fail") or 0)))
+        try:
+            enabled = bool(self.notifier.get_config().get("enabled"))
+            self.btn_ur_dingtalk.setText("钉钉推送设置 · 已开启" if enabled else "钉钉推送设置")
+        except Exception:
+            pass
+        self._ur_render_camera_table()
+        self._ur_render_camera_list()
+        self._ur_apply_filters()
+        self._ur_update_failed_center()
+        self._ur_render_history()
+
+    def _ur_render_camera_table(self):
+        if not hasattr(self, "tbl_ur_cameras"):
+            return
+        report = getattr(self, "_ur_report", {}) or {}
+        cams = list(report.get("per_camera") or [])
+        if hasattr(self, "chk_ur_only_issue") and self.chk_ur_only_issue.isChecked():
+            cams = [c for c in cams if int(c.get("fail") or 0) > 0 or int(c.get("pending") or 0) > 0
+                    or (int(c.get("ok") or 0) + int(c.get("recovered") or 0)) < int(c.get("expected") or 0)]
+        self._ur_cam_rows = cams
+        tbl = self.tbl_ur_cameras
+        tbl.clearContents()
+        tbl.setRowCount(0)
+        tbl.setRowCount(len(cams))
+        for r, c in enumerate(cams):
+            tbl.setRowHeight(r, 40)
+            vals = [
+                str(c.get("name") or c.get("mac") or "-"),
+                str(int(c.get("expected") or 0)),
+                str(int(c.get("ok") or 0)),
+                str(int(c.get("recovered") or 0)),
+                str(int(c.get("pending") or 0)),
+                str(int(c.get("fail") or 0)),
+                f"{float(c.get('rate_pct') or 0):.1f}%",
+            ]
+            for col, v in enumerate(vals):
+                it = QTableWidgetItem(v)
+                if col == 5 and int(c.get("fail") or 0) > 0:
+                    it.setForeground(QColor("#FF3B30"))
+                elif col == 4 and int(c.get("pending") or 0) > 0:
+                    it.setForeground(QColor("#007AFF"))
+                elif col in (2, 3) and (int(c.get("ok") or 0) + int(c.get("recovered") or 0)) > 0:
+                    it.setForeground(QColor("#248A3D"))
+                tbl.setItem(r, col, it)
+            bar = Timeline24hBar()
+            bar.set_cells(c.get("timeline_48") or ["empty"] * 48)
+            tbl.setCellWidget(r, 7, bar)
+            op = QWidget()
+            ol = QHBoxLayout(op)
+            ol.setContentsMargins(4, 4, 4, 4)
+            ol.setSpacing(4)
+            b1 = _btn("明细", "", lambda _f=False, cam=dict(c): self._ur_show_camera_detail(cam))
+            b2 = _btn("重传", "warn", lambda _f=False, cam=dict(c): self._ur_retry_camera(cam))
+            for _b in (b1, b2):
+                _b.setFixedHeight(26)
+                _b.setStyleSheet("padding:2px 8px; font-size:11px;")
+            ol.addWidget(b1)
+            ol.addWidget(b2)
+            tbl.setCellWidget(r, 8, op)
+
+    def _ur_render_camera_list(self):
+        if not hasattr(self, "list_ur_cams"):
+            return
+        report = getattr(self, "_ur_report", {}) or {}
+        cams = list(report.get("per_camera") or [])
+        self.list_ur_cams.blockSignals(True)
+        self.list_ur_cams.clear()
+        all_item = QListWidgetItem("全部摄像头")
+        all_item.setData(Qt.UserRole, "")
+        self.list_ur_cams.addItem(all_item)
+        for c in cams:
+            nm = str(c.get("name") or c.get("mac") or "-")
+            fail_n = int(c.get("fail") or 0)
+            text = f"{nm}" + (f" · {fail_n} 失败" if fail_n else "")
+            it = QListWidgetItem(text)
+            it.setData(Qt.UserRole, str(c.get("mac") or ""))
+            if fail_n > 0:
+                it.setForeground(QColor("#FF3B30"))
+            self.list_ur_cams.addItem(it)
+        self.list_ur_cams.setCurrentRow(0)
+        self.list_ur_cams.blockSignals(False)
+        self._ur_cam_filter = ""
+
+    def _ur_on_camera_list_changed(self, current, _previous=None):
+        if current is None:
+            return
+        self._ur_cam_filter = str(current.data(Qt.UserRole) or "")
+        self._ur_apply_filters()
+
+    def _ur_on_camera_double_click(self, row: int, _col: int):
+        rows = getattr(self, "_ur_cam_rows", [])
+        if 0 <= row < len(rows):
+            self._ur_show_camera_detail(rows[row])
+
+    def _ur_show_camera_detail(self, cam: dict):
+        mac = str(cam.get("mac") or "")
+        self._ur_cam_filter = mac
+        if hasattr(self, "list_ur_cams"):
+            for i in range(self.list_ur_cams.count()):
+                it = self.list_ur_cams.item(i)
+                if str(it.data(Qt.UserRole) or "") == mac:
+                    self.list_ur_cams.setCurrentRow(i)
+                    break
+        self.ur_tabs.setCurrentIndex(1)
+        self._ur_apply_filters()
+
+    def _ur_retry_camera(self, cam: dict):
+        mac = str(cam.get("mac") or "")
+        try:
+            n = self.backup.retry_failed_for_day(self._ur_date, mac=mac)
+        except Exception as exc:
+            QMessageBox.warning(self, "重传失败", str(exc))
+            return
+        self._refresh_upload_records_ui(force=True)
+        QMessageBox.information(self, "重传已提交", f"已重新入队 {n} 个失败/待补切片")
+
+    def _ur_set_status_filter(self, label: str):
+        self._ur_status_filter = label
+        for lb, b in getattr(self, "ur_status_btns", {}).items():
+            b.setChecked(lb == label)
+        self._ur_apply_filters()
+
+    def _ur_apply_filters(self):
+        if not hasattr(self, "tbl_ur_records"):
+            return
+        report = getattr(self, "_ur_report", {}) or {}
+        recs = list(report.get("records") or [])
+        mac_filter = str(getattr(self, "_ur_cam_filter", "") or "")
+        if mac_filter:
+            recs = [r for r in recs if str(r.get("mac") or "") == mac_filter]
+        st_map = {
+            "全部": None,
+            "正常落云": ("ok",),
+            "续传补传": ("recovered",),
+            "缓存待传": ("pending",),
+            "拉流失败": ("pull_fail",),
+            "上传失败": ("up_fail",),
+        }
+        st_target = st_map.get(getattr(self, "_ur_status_filter", "全部"))
+        if st_target:
+            recs = [r for r in recs if str(r.get("status") or "") in st_target]
+        src = str(self.cmb_ur_source.currentData() or "")
+        if src:
+            recs = [r for r in recs if str(r.get("source") or "") == src]
+        notify_sel = str(self.cmb_ur_notify.currentData() or "")
+        if notify_sel == "yes":
+            recs = [r for r in recs if r.get("dingtalk_notified")]
+        elif notify_sel == "no":
+            recs = [r for r in recs if not r.get("dingtalk_notified")]
+        kw = self.ed_ur_search.text().strip().lower()
+        if kw:
+            recs = [
+                r for r in recs
+                if kw in " ".join(str(r.get(k) or "") for k in ("name", "mac", "slice", "err", "local_path", "cloud_path")).lower()
+            ]
+        self._ur_filtered_records = recs
+        self._ur_render_record_table(recs)
+
+    def _ur_status_text(self, status: str) -> str:
+        return {
+            "ok": "正常落云",
+            "recovered": "续传补传",
+            "pending": "缓存待传",
+            "pull_fail": "拉流失败",
+            "up_fail": "上传失败",
+        }.get(status, status or "-")
+
+    def _ur_render_record_table(self, records: list[dict]):
+        tbl = self.tbl_ur_records
+        tbl.clearContents()
+        tbl.setRowCount(0)
+        tbl.setRowCount(len(records))
+        for i, r in enumerate(records):
+            tbl.setRowHeight(i, 38)
+            st = str(r.get("status") or "")
+            vals = [
+                str(r.get("time_str") or ""),
+                str(r.get("name") or "-"),
+                str(r.get("slice") or "-"),
+                str(r.get("source") or "-"),
+                self._ur_status_text(st),
+                fmt_bytes(int(r.get("bytes") or 0)) if r.get("bytes") else "-",
+                "已推送" if r.get("dingtalk_notified") else "未推送",
+            ]
+            for c, v in enumerate(vals):
+                it = QTableWidgetItem(v)
+                if c == 4:
+                    if st == "ok":
+                        it.setForeground(QColor("#248A3D"))
+                    elif st == "recovered":
+                        it.setForeground(QColor("#00A8E8"))
+                    elif st == "pending":
+                        it.setForeground(QColor("#007AFF"))
+                    else:
+                        it.setForeground(QColor("#FF3B30"))
+                tbl.setItem(i, c, it)
+            op = QWidget()
+            ol = QHBoxLayout(op)
+            ol.setContentsMargins(4, 4, 4, 4)
+            ol.setSpacing(4)
+            for _b in (
+                _btn("查看", "", lambda _f=False, rec=dict(r): self._ur_view_record(rec)),
+                _btn("重传", "warn", lambda _f=False, rec=dict(r): self._ur_retry_slice(rec)),
+                _btn("进度", "", lambda _f=False, rec=dict(r): self._ur_show_progress(rec)),
+            ):
+                _b.setFixedHeight(26)
+                _b.setStyleSheet("padding:2px 6px; font-size:11px;")
+                ol.addWidget(_b)
+            tbl.setCellWidget(i, 7, op)
+
+    def _ur_view_record(self, rec: dict):
+        md = "\n".join([
+            f"### {self._ur_status_text(str(rec.get('status') or ''))} · {rec.get('name') or '-'}",
+            f"- 录像时段：{rec.get('slice') or '-'}",
+            f"- 归档来源：{rec.get('source') or '-'}",
+            f"- 大小：{fmt_bytes(int(rec.get('bytes') or 0))}",
+            f"- 云盘路径：{rec.get('cloud_path') or '-'}",
+            f"- 本地路径：{rec.get('local_path') or '-'}",
+            f"- 失败原因：{rec.get('err') or '无'}",
+            f"- 钉钉已通知：{'是' if rec.get('dingtalk_notified') else '否'}",
+        ])
+        self._ur_show_markdown_dialog("切片详情", md)
+
+    def _ur_show_progress(self, rec: dict):
+        st = str(rec.get("status") or "")
+        if st == "pending":
+            QMessageBox.information(self, "上传进度", f"{rec.get('name')} {rec.get('slice')} 正在等待/进行后台上传")
+        else:
+            QMessageBox.information(self, "上传进度", f"{rec.get('name')} {rec.get('slice')}：{self._ur_status_text(st)}")
+
+    def _ur_retry_slice(self, rec: dict):
+        try:
+            ok = self.backup.retry_single_slice(str(rec.get("mac") or ""), int(rec.get("start") or 0), int(rec.get("end") or 0))
+        except Exception as exc:
+            QMessageBox.warning(self, "重传失败", str(exc))
+            return
+        self._refresh_upload_records_ui(force=True)
+        QMessageBox.information(self, "重传", "已重新入队重传" if ok else "该切片当前未处于失败状态或已在队列中")
+
+    def _ur_export_csv(self):
+        path, _ = QFileDialog.getSaveFileName(
+            self, "导出日报 CSV", f"upload_report_{self._ur_date}.csv", "CSV 文件 (*.csv)"
+        )
+        if not path:
+            return
+        try:
+            n = self.backup.export_daily_csv(list((self._ur_report or {}).get("records") or []), path)
+            QMessageBox.information(self, "导出成功", f"已导出 {n} 条记录到：\n{path}")
+        except Exception as exc:
+            QMessageBox.critical(self, "导出失败", str(exc))
+
+    def _ur_export_filtered_csv(self):
+        path, _ = QFileDialog.getSaveFileName(
+            self, "导出筛选 CSV", f"upload_filtered_{self._ur_date}.csv", "CSV 文件 (*.csv)"
+        )
+        if not path:
+            return
+        try:
+            n = self.backup.export_daily_csv(list(getattr(self, "_ur_filtered_records", []) or []), path)
+            QMessageBox.information(self, "导出成功", f"已导出 {n} 条筛选记录到：\n{path}")
+        except Exception as exc:
+            QMessageBox.critical(self, "导出失败", str(exc))
+
+    def _ur_set_fail_filter(self, label: str):
+        self._ur_fail_filter = label
+        for lb, b in getattr(self, "ur_fail_btns", {}).items():
+            b.setChecked(lb == label)
+        self._ur_update_failed_center()
+
+    def _ur_update_failed_center(self):
+        if not hasattr(self, "tbl_ur_failed"):
+            return
+        report = getattr(self, "_ur_report", {}) or {}
+        folder = report.get("failed_folder") or {}
+        n_files = int(folder.get("file_count") or 0)
+        n_bytes = int(folder.get("total_bytes") or 0)
+        self.lbl_ur_failed_banner.setText(
+            f"独立失败待补目录：data\\failed_uploads\\（{n_files} 个 MP4 · {fmt_bytes(n_bytes)}）"
+        )
+        fails = [r for r in (report.get("records") or []) if str(r.get("status") or "") in ("pull_fail", "up_fail")]
+        flt = getattr(self, "_ur_fail_filter", "全部")
+        if flt == "拉流失败":
+            fails = [r for r in fails if r.get("status") == "pull_fail"]
+        elif flt == "上传失败":
+            fails = [r for r in fails if r.get("status") == "up_fail"]
+        elif flt == "云端校验失败":
+            fails = [r for r in fails if r.get("status") in ("verify_fail", "merge_fail")]
+        self._ur_failed_records = fails
+        tbl = self.tbl_ur_failed
+        tbl.clearContents()
+        tbl.setRowCount(0)
+        tbl.setRowCount(len(fails))
+        for i, r in enumerate(fails):
+            tbl.setRowHeight(i, 38)
+            st = str(r.get("status") or "up_fail")
+            label = "拉流失败" if st == "pull_fail" else ("上传失败" if st == "up_fail" else st)
+            vals = [
+                str(r.get("time_str") or ""),
+                str(r.get("name") or "-"),
+                str(r.get("slice") or "-"),
+                label,
+                str(r.get("err") or "-"),
+                str(r.get("local_path") or "-"),
+                "已推送" if r.get("dingtalk_notified") else "未推送",
+            ]
+            for c, v in enumerate(vals):
+                it = QTableWidgetItem(v)
+                if c == 3:
+                    it.setForeground(QColor("#FF3B30"))
+                tbl.setItem(i, c, it)
+            op = QWidget()
+            ol = QHBoxLayout(op)
+            ol.setContentsMargins(4, 4, 4, 4)
+            ol.setSpacing(4)
+            if r.get("local_path"):
+                b_loc = _btn("定位", "", lambda _f=False, p=str(r.get("local_path")): self._ur_locate_file(p))
+                b_loc.setFixedHeight(26)
+                b_loc.setStyleSheet("padding:2px 8px; font-size:11px;")
+                ol.addWidget(b_loc)
+            b_ret = _btn("重传", "warn", lambda _f=False, rec=dict(r): self._ur_retry_slice(rec))
+            b_ret.setFixedHeight(26)
+            b_ret.setStyleSheet("padding:2px 8px; font-size:11px;")
+            ol.addWidget(b_ret)
+            tbl.setCellWidget(i, 7, op)
+
+    def _ur_open_failed_dir(self):
+        path = getattr(self.transfer, "failed_dir", "") or os.path.join(self.data_dir, "failed_uploads")
+        try:
+            os.makedirs(path, exist_ok=True)
+            os.startfile(path)
+        except Exception as exc:
+            QMessageBox.information(self, "失败待补目录", f"{path}\n{exc}")
+
+    def _ur_locate_file(self, path: str):
+        if not path or not os.path.exists(path):
+            QMessageBox.information(self, "定位", "该本地文件已不存在（可能已补传成功并清理）")
+            return
+        try:
+            subprocess.Popen(["explorer", "/select,", os.path.normpath(path)])
+        except Exception as exc:
+            QMessageBox.information(self, "定位", f"{path}\n{exc}")
+
+    def _ur_retry_all_failed(self):
+        try:
+            n = self.backup.retry_failed_for_day(self._ur_date)
+        except Exception as exc:
+            QMessageBox.warning(self, "重传失败", str(exc))
+            return
+        self._refresh_upload_records_ui(force=True)
+        QMessageBox.information(self, "一键重传", f"已重新投递 {n} 个失败/待补任务")
+
+    def _ur_retry_day(self):
+        self._ur_retry_all_failed()
+
+    def _ur_push_failures_dingtalk(self):
+        fails = list(getattr(self, "_ur_failed_records", []) or [])
+        if not fails:
+            QMessageBox.information(self, "推送失败清单", "当日没有未解决的失败记录")
+            return
+        try:
+            for r in fails[:20]:
+                self.notifier.notify_failure(
+                    "up_fail" if r.get("status") == "up_fail" else "pull_fail",
+                    r.get("name") or "", r.get("slice") or "", r.get("err") or "",
+                    local_path=r.get("local_path") or "", mac=r.get("mac") or "",
+                    start=int(r.get("start") or 0), end=int(r.get("end") or 0),
+                    day=r.get("day") or self._ur_date,
+                )
+            ok = self.notifier.flush_failures(force=True)
+        except Exception as exc:
+            QMessageBox.warning(self, "推送失败", str(exc))
+            return
+        self._ur_render_history()
+        QMessageBox.information(self, "推送失败清单", "失败清单已推送到钉钉" if ok else "钉钉未开启或发送失败，请检查钉钉设置")
+
+    def _ur_set_dt_cat(self, cat: str, label: str):
+        self._ur_dt_cat_filter = cat
+        for ct, b in getattr(self, "ur_dt_cat_btns", {}).items():
+            b.setChecked(ct == cat)
+        self._ur_render_history()
+
+    def _ur_render_history(self):
+        if not hasattr(self, "tbl_ur_dt_history"):
+            return
+        try:
+            st = self.notifier.status()
+            quiet_txt = "开启" if st.get("quiet_enabled") else "关闭"
+            in_q = "（当前免打扰中）" if st.get("in_quiet") else ""
+            self.lbl_ur_dt_status.setText(
+                f"限流 {int(st.get('rate_count') or 0)}/{int(st.get('rate_limit') or 18)} 条/分 · "
+                f"夜间免打扰：{quiet_txt}{in_q} · 待合并失败 {int(st.get('pending_failures') or 0)} 条"
+            )
+            rows = self.notifier.list_history(limit=200, category=getattr(self, "_ur_dt_cat_filter", ""))
+        except Exception:
+            rows = []
+        self._ur_dt_rows = rows
+        cat_label = {
+            "daily": "日报", "fail_alert": "失败告警", "urgent": "紧急告警",
+            "ok_ev": "成功事件", "test": "测试",
+        }
+        tbl = self.tbl_ur_dt_history
+        tbl.clearContents()
+        tbl.setRowCount(0)
+        tbl.setRowCount(len(rows))
+        for i, r in enumerate(rows):
+            tbl.setRowHeight(i, 38)
+            ts = float(r.get("ts") or 0)
+            vals = [
+                time.strftime("%m-%d %H:%M:%S", time.localtime(ts)) if ts else "-",
+                cat_label.get(str(r.get("category") or ""), str(r.get("category") or "-")),
+                str(r.get("title") or "-"),
+                "成功" if r.get("ok") else f"失败({r.get('errcode')})",
+                str(r.get("errmsg") or ""),
+            ]
+            for c, v in enumerate(vals):
+                it = QTableWidgetItem(v)
+                if c == 3:
+                    it.setForeground(QColor("#248A3D" if r.get("ok") else "#FF3B30"))
+                tbl.setItem(i, c, it)
+            op = QWidget()
+            ol = QHBoxLayout(op)
+            ol.setContentsMargins(4, 4, 4, 4)
+            ol.setSpacing(4)
+            for _b in (
+                _btn("详情", "", lambda _f=False, rec=dict(r): self._ur_history_detail(rec)),
+                _btn("重发", "soft", lambda _f=False, rid=str(r.get("id") or ""): self._ur_history_resend(rid)),
+            ):
+                _b.setFixedHeight(26)
+                _b.setStyleSheet("padding:2px 8px; font-size:11px;")
+                ol.addWidget(_b)
+            tbl.setCellWidget(i, 5, op)
+
+    def _ur_show_markdown_dialog(self, title: str, markdown: str):
+        dlg = QDialog(self)
+        dlg.setWindowTitle(title)
+        dlg.resize(560, 420)
+        lay = QVBoxLayout(dlg)
+        txt = QPlainTextEdit()
+        txt.setReadOnly(True)
+        txt.setPlainText(str(markdown or ""))
+        lay.addWidget(txt, 1)
+        row = QHBoxLayout()
+        row.addStretch()
+        row.addWidget(_btn("关闭", "primary", dlg.accept))
+        lay.addLayout(row)
+        dlg.exec()
+
+    def _ur_history_detail(self, rec: dict):
+        self._ur_show_markdown_dialog("钉钉推送详情", str(rec.get("markdown") or ""))
+
+    def _ur_history_resend(self, rid: str):
+        try:
+            ok = self.notifier.resend(rid)
+        except Exception as exc:
+            QMessageBox.warning(self, "重发失败", str(exc))
+            return
+        self._ur_render_history()
+        QMessageBox.information(self, "重发", "已重新发送" if ok else "重发失败，请检查钉钉配置或限流")
+
+    def _ur_open_dingtalk_settings(self):
+        dlg = DingTalkSettingsDialog(
+            self, self.notifier, self._ur_on_dingtalk_saved,
+            report_provider=self.backup.get_daily_upload_report,
+            sys_status_provider=self.backup.get_system_status,
+        )
+        dlg.exec()
+        self._ur_on_dingtalk_saved()
+
+    def _ur_on_dingtalk_saved(self):
+        try:
+            enabled = bool(self.notifier.get_config().get("enabled"))
+            self.btn_ur_dingtalk.setText("钉钉推送设置 · 已开启" if enabled else "钉钉推送设置")
+        except Exception:
+            pass
+        if hasattr(self, "ur_tabs"):
+            self._ur_render_history()
+
+    def _ur_push_daily(self):
+        self.btn_ur_push_daily.setEnabled(False)
+        self.btn_ur_push_daily.setText("推送中...")
+
+        def _work():
+            try:
+                ok = self.notifier.send_daily(self._ur_date, manual=True)
+            except Exception:
+                ok = False
+
+            def _done():
+                self.btn_ur_push_daily.setEnabled(True)
+                self.btn_ur_push_daily.setText("立即推日报")
+                self._ur_render_history()
+                if not ok:
+                    QMessageBox.warning(self, "推送日报", "日报推送失败，请检查钉钉 Webhook / 开关 / 限流配置")
+
+            try:
+                self.bridge.call(_done)
+            except Exception:
+                pass
+
+        threading.Thread(target=_work, daemon=True, name="dingtalk-daily").start()
+
     # ---------- 页面 3：可选 WinFsp 挂载盘 ----------
 
     def _build_page_mount(self) -> QWidget:
@@ -3597,7 +5048,7 @@ class MainWindow(QMainWindow):
                 extra={"user_domain_id": res.get("user_domain_id"), "router_info": res.get("router_info") or []},
                 provider=PROVIDER_139,
             )
-            log.info("移动云盘账号 %s 登录成功！", res["account"])
+            log.info("移动云盘账号 %s 登录成功！", sanitize_log_text(res["account"]))
             self.backup.cloud_auth_lost = False
             if "移动云盘登录" in (self.backup.last_error or ""):
                 self.backup.last_error = ""
@@ -3716,7 +5167,7 @@ class MainWindow(QMainWindow):
     def _open_ydkj_qr(self):
         def _ok(info: dict):
             self.backup.auth_lost = False
-            log.info("移动爱家扫码登录成功：%s", info.get("phone"))
+            log.info("移动爱家扫码登录成功：%s", sanitize_log_text(info.get("phone") or ""))
             self._refresh_backup_ui()
             self._refresh_accounts_table()
             self._refresh_cameras()
@@ -3850,8 +5301,24 @@ class MainWindow(QMainWindow):
 
     def _shutdown_engines(self):
         self._stop_all = True
-        self.backup.stop()
-        self.transfer.stop()
+        try:
+            if getattr(self, "_timer", None) is not None:
+                self._timer.stop()
+        except Exception:
+            pass
+        try:
+            self.backup.stop()
+        except Exception as exc:
+            log.warning("停止监控备份引擎异常: %s", exc)
+        try:
+            self.transfer.stop()
+        except Exception as exc:
+            log.warning("停止直传引擎异常: %s", exc)
+        try:
+            if getattr(self, "notifier", None) is not None:
+                self.notifier.stop()
+        except Exception as exc:
+            log.warning("停止钉钉推送引擎异常: %s", exc)
         _set_system_awake(False)
         for acc in list(self.mounts.keys()):
             m = self.mounts.pop(acc, None)
@@ -3906,8 +5373,10 @@ class MainWindow(QMainWindow):
         if page == 1:
             self._refresh_backup_ui()
         elif page == 2:
+            self._refresh_upload_records_ui(light=True)
+        elif page == 3:
             self._refresh_transfers_ui(tf, update_sidebar=False)
-        elif page == 4:
+        elif page == 5:
             self._flush_logs()
 
 

@@ -17,7 +17,7 @@ import shutil
 import threading
 import time
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 
 from winfspy import (
     FileSystem,
@@ -70,6 +70,9 @@ BCACHE_MAX = 16                  # 同时缓存的文件块镜像数
 DIR_TTL = 10.0                   # 目录缓存 TTL（秒）
 NEG_TTL = 5.0                    # 负缓存 TTL
 DIR_CACHE_MAX = 1000             # 目录缓存条目上限（LRU：超了淘汰最久没访问的目录）
+ENTRIES_MAX = 20000              # 路径条目缓存上限（超了淘汰最久未访问且未被引用条目）
+NEG_MAX = 10000                  # 负缓存条目上限
+NEG_CLEAN_AGE = 60.0             # 负缓存周期清理阈值（秒）
 DIR_MAX_AGE = 300.0              # 目录缓存最长寿命（秒）：超过就当没有，重新列目录
 UPLOAD_WORKERS = 2
 ORPHAN_AUTO_MAX = 1024 ** 3      # 孤儿暂存镜像自动续传的上限（>1 GB 只登记不自动传）
@@ -458,7 +461,7 @@ class UploadJournal:
 
 class Entry:
     """云端条目（文件/目录）。"""
-    __slots__ = ("file_id", "name", "is_dir", "size", "mtime", "ctime", "local_only")
+    __slots__ = ("file_id", "name", "is_dir", "size", "mtime", "ctime", "local_only", "last_access")
 
     def __init__(self, file_id, name, is_dir, size=0, mtime=None, ctime=None, local_only=False):
         self.file_id = file_id          # None 表示尚未上传（local_only）
@@ -468,6 +471,7 @@ class Entry:
         self.mtime = mtime or time.time()
         self.ctime = ctime or self.mtime
         self.local_only = local_only
+        self.last_access = time.time()
 
     def file_info(self):
         attrs = FILE_ATTRIBUTE.FILE_ATTRIBUTE_DIRECTORY if self.is_dir else (
@@ -582,18 +586,6 @@ def load_settings() -> dict:
         return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
         return {}
-
-
-def save_settings(data: dict) -> None:
-    """原子写 settings.json（先写 .tmp 再 replace）。"""
-    try:
-        os.makedirs(STATS_DIR, exist_ok=True)
-        tmp = SETTINGS_FILE + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, SETTINGS_FILE)
-    except OSError:
-        log.warning("保存设置失败: %s", SETTINGS_FILE, exc_info=True)
 
 
 def auto_cache_limit_gb(temp_dir: str | None = None) -> float:
@@ -1197,6 +1189,7 @@ class Cloud139Operations(BaseFileSystemOperations):
 
         # 上传队列
         self._upload_pool = ThreadPoolExecutor(max_workers=UPLOAD_WORKERS, thread_name_prefix="up")
+        self._net_pool = ThreadPoolExecutor(max_workers=16, thread_name_prefix="cfs-net")
         self._upload_paused = set()          # 用户暂停的路径
         self._upload_tid = {}                # 路径 -> 传输面板任务 id
         self._upload_q = deque()             # 等待上传的路径（FIFO）
@@ -1247,29 +1240,20 @@ class Cloud139Operations(BaseFileSystemOperations):
 
     # ---------- 网络调用限时 ----------
     def _net_call(self, fn, deadline, what):
-        """执行网络调用，超过 ``deadline`` 秒立刻放弃（不再等待那个线程）。
-
-        为什么不能在 WinFsp 回调里无限等网络：回调挂在派发线程上，IRP 不完成，
-        资源管理器/任务管理器枚举盘符就会一起卡死，严重时整个会话的 I/O 挂住。
-        超时后遗留的线程由 requests 自身超时兜底回收，不会阻塞任何回调。
-        """
-        box = {}
-        done = threading.Event()
-
-        def runner():
-            try:
-                box["value"] = fn()
-            except BaseException as exc:  # noqa: BLE001 —— 原样抛回给调用方
-                box["error"] = exc
-            finally:
-                done.set()
-
-        threading.Thread(target=runner, name=f"net:{what}", daemon=True).start()
-        if not done.wait(max(0.1, deadline)):
+        """在复用的有界线程池中执行网络调用；超时仅取消等待并释放调用方，不再无限堆线程。"""
+        if self.stopping:
             raise NetTimeout(what, deadline)
-        if "error" in box:
-            raise box["error"]
-        return box["value"]
+        try:
+            fut = self._net_pool.submit(fn)
+        except RuntimeError as exc:
+            raise NetTimeout(what, deadline) from exc
+        try:
+            return fut.result(timeout=max(0.1, deadline))
+        except FutureTimeoutError:
+            fut.cancel()
+            raise NetTimeout(what, deadline)
+        except BaseException:
+            raise
 
     def _list_dir(self, target_id, deadline, sink):
         """调用具体网盘客户端的 list_dir（兼容不支持 deadline/sink 的实现）。"""
@@ -1285,7 +1269,7 @@ class Cloud139Operations(BaseFileSystemOperations):
             if now - self._warned.get(key, 0.0) < gap:
                 return
             self._warned[key] = now
-        self._status("⚠ " + msg)
+        self._status("注意：" + msg)
         if alert and self.alert_cb:
             try:
                 self.alert_cb(msg)
@@ -1384,6 +1368,72 @@ class Cloud139Operations(BaseFileSystemOperations):
         else:
             log.debug("dir cache trimmed: -%d (now %d)", excess, len(self._dirs))
 
+    def _entries_trim_locked(self):
+        """_entries 容量保护：只在超 ENTRIES_MAX 时淘汰最久未访问且未被引用的非根条目。"""
+        excess = len(self._entries) - ENTRIES_MAX
+        if excess <= 0:
+            return
+        protected = {"\\"}
+
+        def _protect_with_ancestors(path: str):
+            p = self._norm(path)
+            if not p:
+                return
+            protected.add(p)
+            parts = [x for x in p.split("\\") if x]
+            acc = ""
+            for part in parts:
+                acc = acc + "\\" + part
+                protected.add(acc)
+
+        try:
+            for ctx in list(self._opens.values()):
+                if getattr(ctx, "path", None):
+                    _protect_with_ancestors(ctx.path)
+        except Exception:
+            pass
+        try:
+            with self._upload_lock:
+                refs = list(self._uploading) + list(self._upload_latest_temp.keys()) + list(self._pending_reupload)
+                refs += list(self._upload_q_set) + list(self._upload_paused)
+            for ref in refs:
+                if ref:
+                    _protect_with_ancestors(ref)
+        except Exception:
+            pass
+        candidates = []
+        now = time.time()
+        for path, ent in list(self._entries.items()):
+            if path == "\\" or path in protected:
+                continue
+            if getattr(ent, "local_only", False) or getattr(ent, "file_id", None) is None:
+                continue
+            candidates.append((getattr(ent, "last_access", None) or getattr(ent, "mtime", None) or now, path))
+        candidates.sort(key=lambda x: x[0])
+        removed = 0
+        for _ts, path in candidates[:excess]:
+            if self._entries.pop(path, None) is not None:
+                removed += 1
+        if removed:
+            log.debug("entry cache trimmed: -%d (now %d)", removed, len(self._entries))
+
+    def _neg_trim_locked(self, now: float | None = None):
+        """负缓存过期清理 + 容量上限保护（调用方须持 _cache_lock）。"""
+        now = time.time() if now is None else now
+        stale = [k for k, v in list(self._neg.items()) if now - float(v or 0.0) > NEG_CLEAN_AGE]
+        for k in stale:
+            self._neg.pop(k, None)
+        excess = len(self._neg) - NEG_MAX
+        if excess > 0:
+            old = sorted(self._neg.items(), key=lambda kv: float(kv[1] or 0.0))
+            for k, _v in old[:excess]:
+                self._neg.pop(k, None)
+
+    def _trim_caches(self, now: float | None = None):
+        with self._cache_lock:
+            self._entries_trim_locked()
+            self._neg_trim_locked(now)
+
     def _refresh_dir(self, dir_path: str, deadline: float = None, strict: bool = False):
         """从云端刷新目录列表并重建该层缓存。
 
@@ -1478,6 +1528,8 @@ class Cloud139Operations(BaseFileSystemOperations):
             self._dirs[dir_path] = {"items": mapping, "ts": now, "at": now}
             self._dirs_trim_locked()
             self._neg = {k: v for k, v in self._neg.items() if not k.startswith(dir_path)}
+            self._entries_trim_locked()
+            self._neg_trim_locked(now)
         self._status(f"已载入 {dir_path}（{len(mapping)} 项"
                      + ("，部分" if partial else "") + "）")
 
@@ -1561,6 +1613,7 @@ class Cloud139Operations(BaseFileSystemOperations):
         with self._cache_lock:
             e = self._ci_get(self._entries, path)
             if e is not None:
+                e.last_access = time.time()
                 # 若父目录缓存新鲜则直接信任（负缓存不得遮蔽已存在条目）
                 cached = self._dirs.get(self._parent(path))
                 if cached and time.time() - cached["ts"] < DIR_TTL:
@@ -1575,9 +1628,12 @@ class Cloud139Operations(BaseFileSystemOperations):
         with self._cache_lock:
             e = self._ci_get(self._entries, path) or self._ci_get(parent_items, self._basename(path))
             if e is None:
-                self._neg[path] = time.time()
+                now = time.time()
+                self._neg[path] = now
+                self._neg_trim_locked(now)
                 raise NTStatusObjectNameNotFound()
-        return e
+            e.last_access = time.time()
+            return e
 
     # ---------- WinFsp 操作 ----------
 
@@ -1667,6 +1723,7 @@ class Cloud139Operations(BaseFileSystemOperations):
             self._entries[path] = entry
             self._neg.pop(path, None)   # 新建即存在：清除历史负缓存
             self._dirs.get(parent_path, {}).setdefault("items", {})[name] = entry
+            self._entries_trim_locked()
         ctx = OpenFileContext(self, path, Entry(entry.file_id, name, is_dir, 0, now, now, entry.local_only),
                               writable=True)
         if not is_dir:
@@ -2103,6 +2160,7 @@ class Cloud139Operations(BaseFileSystemOperations):
             self._neg.pop(new_path, None)
             for k in [k for k in self._neg if k.startswith(new_path + "\\")]:
                 self._neg.pop(k, None)
+            self._entries_trim_locked()
         self._invalidate(old_path, children=False)
         if live:
             # 被掐断的那份内容跟着改名走，并在新路径上重新排队（否则新名字下会是空文件）
@@ -2837,7 +2895,7 @@ class Cloud139Operations(BaseFileSystemOperations):
                             tid = self._upload_tid.get(path)
                             if tid:
                                 self.transfers.finish(tid, False, reason)
-                            self._status(f"❌ {reason}: {path}")
+                            self._status(f"失败：{reason}: {path}")
                             log.warning("upload %s: rewrite retry limit reached (%d)",
                                         path, rewrite_attempts)
                             return
@@ -2881,7 +2939,7 @@ class Cloud139Operations(BaseFileSystemOperations):
                         tid = self._upload_tid.get(path)
                         if tid:
                             self.transfers.finish(tid, False, reason)
-                        self._status(f"❌ 上传跳过（本地磁盘空间不足）: {path} —— {reason}")
+                        self._status(f"上传跳过（本地磁盘空间不足）: {path} —— {reason}")
                         log.warning("upload %s skipped: %s", path, reason)
                         return
                     attempts += 1
@@ -2894,7 +2952,7 @@ class Cloud139Operations(BaseFileSystemOperations):
                             self._upload_bytes.pop(path, None)
                             self._upload_samples.pop(path, None)
                         self._stat_fail = getattr(self, "_stat_fail", 0) + 1
-                        self._status(f"❌ 上传失败（已重试 {attempts} 次）: {path} ({exc})")
+                        self._status(f"上传失败（已重试 {attempts} 次）: {path} ({exc})")
                         self._alert(
                             f"上传失败: {path}\n{exc}\n\n文件已保留在本地缓存，"
                             f"重新挂载后将自动断点续传。")
@@ -3188,16 +3246,18 @@ class Cloud139Operations(BaseFileSystemOperations):
         for k in range(attempts):
             if k:
                 time.sleep(min(8, 2 ** k))
+            sess = None
+            resp = None
             try:
-                s = _rq.Session()
-                s.trust_env = False  # 直连
+                sess = _rq.Session()
+                sess.trust_env = False  # 直连
                 headers = {"Content-Length": str(length)}
                 if extra_headers:
                     headers.update(extra_headers)
                 with open(temp_path, "rb") as f:
                     f.seek(offset)
-                    resp = s.put(url, data=_FileSlice(f, length, on_bytes), timeout=600,
-                                 headers=headers)
+                    resp = sess.put(url, data=_FileSlice(f, length, on_bytes), timeout=600,
+                                    headers=headers)
                 if resp.status_code in (200, 201, 204):
                     return resp.headers.get("ETag") or resp.headers.get("Etag")
                 last = Yun139Error("PUT", f"分片上传失败 HTTP {resp.status_code}", resp.status_code)
@@ -3206,6 +3266,17 @@ class Cloud139Operations(BaseFileSystemOperations):
                 raise
             except Exception as exc:
                 last = exc
+            finally:
+                if resp is not None:
+                    try:
+                        resp.close()
+                    except Exception:
+                        pass
+                if sess is not None:
+                    try:
+                        sess.close()
+                    except Exception:
+                        pass
         raise last if last else Yun139Error("PUT", "分片上传失败")
 
     def _settle_cloud_name(self, new_fid: str, parent_fid: str, name: str, old_fid):
@@ -3242,7 +3313,7 @@ class Cloud139Operations(BaseFileSystemOperations):
             except Yun139Error as exc:
                 log.warning("settle rename: %s", exc)
             time.sleep(0.6 + 0.4 * i)
-        self._status(f"⚠ 云端文件名暂未恢复为 {name}（内容完整）: " + name)
+        self._status(f"云端文件名暂未恢复为 {name}（内容完整）: " + name)
 
     def _finish_upload(self, path, temp_path, parent_path, name, new_fid, size):
         """上传收尾：落名、更新缓存、清日志、删临时镜像。"""
@@ -3264,6 +3335,7 @@ class Cloud139Operations(BaseFileSystemOperations):
             d = self._dirs.get(parent_path)
             if d:
                 d["items"][name] = new_entry
+            self._entries_trim_locked()
         self.journal.finish(path)
         with self._upload_lock:
             # 进度/采样字典必须清：每文件约 8KB，长跑一个月就是上百 MB
@@ -3388,8 +3460,8 @@ class Cloud139Operations(BaseFileSystemOperations):
 
         2026-10-28 丢文件事故：233 MB 镜像躺在 temp 目录里、journal 是空的，
         重启后没人认领，过 24 小时还会被清扫。这里逐个核实：
-        云端已有同名同大小 → 那只是读完留下的镜像副本，删掉；
-        云端没有 → 当成待上传续传。
+        云端已有同名 → 仍登记进 journal 并 hold 保留待核对，绝不凭同名同大小删除本地镜像；
+        云端没有 → 当成待上传续传（超大镜像只登记 hold，不自动上传）。
 
         min_age：只认领「已经静默这么多秒」的镜像，避免把正在写入的文件拿去传。
         """
@@ -3425,13 +3497,13 @@ class Cloud139Operations(BaseFileSystemOperations):
             if not cloud_path or cloud_path in known_paths:
                 continue
             if cloud_path.lower().endswith(".uploading"):
-                # 归档端「先写 .uploading 再改名」留下的暂存镜像：改名后 journal 已 drop，
-                # 按文件名还原出来的是平铺假路径，传上去只会变成云端垃圾。
-                if age > 600:
-                    try:
-                        os.remove(fp)
-                    except OSError:
-                        pass
+                # 归档端「先写 .uploading 再改名」留下的暂存镜像：按文件名还原出来的是
+                # 平铺假路径，不能自动续传；但也不能直接删除未登记的本地文件，登记并 hold 待核对。
+                if self.journal.ensure(cloud_path, fp, size):
+                    adopted.append(cloud_path)
+                self.journal.set_hold(cloud_path, True)
+                self._status(f"发现未登记的归档中间镜像（.uploading），已登记保留待核对: {cloud_path}")
+                log.warning("adopt orphan %s kept+held (.uploading, size=%d)", cloud_path, size)
                 continue
             parent = self._parent(cloud_path)
             name = self._basename(cloud_path)
@@ -3442,11 +3514,13 @@ class Cloud139Operations(BaseFileSystemOperations):
                 continue
             exist = self._ci_get(items, name) if items else None
             if exist is not None:
-                if exist.file_id and int(getattr(exist, "size", -1) or 0) == size:
-                    try:
-                        os.remove(fp)      # 云端已有：这份只是读镜像
-                    except OSError:
-                        pass
+                # 安全加固：绝不凭“同名同 size”删除未登记的本地镜像！
+                # 统一登记进 journal 并 hold 待核对，保留用户可能尚未上传的新版本。
+                if self.journal.ensure(cloud_path, fp, size):
+                    adopted.append(cloud_path)
+                self.journal.set_hold(cloud_path, True)
+                self._status(f"发现未登记镜像且云端同名存在，已登记保留待核对（不自动覆盖/删除）: {cloud_path}")
+                log.warning("adopt orphan %s kept+held (cloud same-name exists, size=%d)", cloud_path, size)
                 continue
             if self.journal.ensure(cloud_path, fp, size):
                 adopted.append(cloud_path)
@@ -3625,6 +3699,10 @@ class Cloud139Operations(BaseFileSystemOperations):
                 self.enforce_cache_limit(reason="periodic")
             except Exception:
                 log.exception("cache limit check failed")
+            try:
+                self._trim_caches()
+            except Exception:
+                log.exception("memory cache trim failed")
 
     def start_cache_guard(self):
         if self._cache_thread is not None or self.stopping:
@@ -3892,8 +3970,27 @@ class Cloud139Operations(BaseFileSystemOperations):
             self.journal.flush()
         except Exception:
             log.exception("journal flush failed at shutdown")
-        if wait:
-            self._upload_pool.shutdown(wait=True)
+        try:
+            self._upload_pool.shutdown(wait=bool(wait), cancel_futures=not bool(wait))
+        except Exception:
+            log.exception("upload pool shutdown failed")
+        try:
+            net_pool = getattr(self, "_net_pool", None)
+            if net_pool is not None:
+                net_pool.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            log.exception("net pool shutdown failed")
+        threads = [
+            getattr(self, "_watchdog_thread", None),
+            getattr(self, "_cache_thread", None),
+            getattr(self, "_health_thread", None),
+        ]
+        for th in threads:
+            if th is not None and th.is_alive():
+                try:
+                    th.join(timeout=2.0)
+                except Exception:
+                    pass
 
 
 class _FileSlice:
@@ -3976,77 +4073,28 @@ def mount_cloud_disk(client: Yun139Client, mountpoint: str, label: str, temp_dir
         raise
     return fs, ops
 
-# ---------- 账号缓存总览（运行日志页右侧面板用） ----------
-def _cache_tag(dirname: str) -> str:
-    """temp_428462 -> 428462（只用于界面显示）。"""
-    return dirname[5:] if dirname.startswith("temp_") else dirname
-
-
-def account_cache_overview(base: str = None) -> list:
-    """列出每个账号暂存目录的用量。
-
-    返回 [{tag, dir, files, bytes, pending, missing, mtime}]：
-      files   镜像文件数（不含 upload_queue.json）
-      bytes   镜像总字节
-      pending 续传账本里登记的任务数
-      missing 账本里镜像已丢失的任务数
-    """
-    root = base or STATS_DIR
-    rows = []
-    try:
-        names = sorted(os.listdir(root))
-    except OSError:
-        return rows
-    for name in names:
-        if not name.startswith("temp_"):
-            continue
-        d = os.path.join(root, name)
-        if not os.path.isdir(d):
-            continue
-        files = 0
-        total = 0
-        mtime = 0.0
-        try:
-            for entry in os.scandir(d):
-                try:
-                    st = entry.stat()
-                except OSError:
-                    continue
-                if st.st_mtime > mtime:
-                    mtime = st.st_mtime
-                if entry.is_file() and entry.name != "upload_queue.json":
-                    files += 1
-                    total += st.st_size
-        except OSError:
-            pass
-        pending = missing = 0
-        try:
-            with open(os.path.join(d, "upload_queue.json"), "r", encoding="utf-8") as f:
-                data = json.load(f)
-            for t in (data.get("tasks") or []):
-                pending += 1
-                temp = t.get("temp") or ""
-                if not temp or not os.path.exists(temp):
-                    missing += 1
-        except Exception:
-            pass
-        rows.append({"tag": _cache_tag(name), "dir": d, "files": files,
-                     "bytes": total, "pending": pending, "missing": missing,
-                     "mtime": int(mtime)})
-    rows.sort(key=lambda r: r["tag"])
-    return rows
-
-
 def clear_account_cache(dirpath: str):
-    """清空一个账号的暂存镜像，并剔除账本里镜像已丢的任务。
+    """清空一个账号的暂存镜像（仅允许 token_store.APP_DIR 下的 mount_temp_* 目录）。
 
     保留 upload_queue.json（里面还有镜像的任务仍可续传）。
     返回 (删除文件数, 释放字节数)。
     """
+    import token_store
+
+    base = os.path.abspath(str(token_store.APP_DIR))
+    target = os.path.abspath(str(dirpath or ""))
+    try:
+        common = os.path.commonpath([base, target])
+    except ValueError:
+        raise ValueError(f"拒绝清理非法挂载缓存目录: {dirpath!r}")
+    if common != base or target == base or not os.path.basename(target).startswith("mount_temp_"):
+        raise ValueError(f"拒绝清理非挂载缓存目录: {dirpath!r}")
+    if not os.path.isdir(target):
+        return 0, 0
     removed = 0
     freed = 0
     try:
-        for entry in os.scandir(dirpath):
+        for entry in os.scandir(target):
             if not entry.is_file() or entry.name == "upload_queue.json":
                 continue
             try:
@@ -4058,7 +4106,7 @@ def clear_account_cache(dirpath: str):
                 pass
     except OSError:
         pass
-    jp = os.path.join(dirpath, "upload_queue.json")
+    jp = os.path.join(target, "upload_queue.json")
     try:
         with open(jp, "r", encoding="utf-8") as f:
             data = json.load(f)

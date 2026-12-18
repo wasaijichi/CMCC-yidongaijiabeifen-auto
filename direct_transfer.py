@@ -20,14 +20,15 @@ import logging
 import os
 import queue
 import re
+import shutil
 import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from typing import Callable, Optional
 
 import requests
 
-from yun139_client import Yun139Client, Yun139Error
+from yun139_client import TokenExpiredError, Yun139Client, Yun139Error
 
 log = logging.getLogger("direct_transfer")
 
@@ -151,6 +152,196 @@ def _norm_cloud_path(path: str) -> str:
     return p
 
 
+_WIN_RESERVED_NAMES = {"CON", "PRN", "AUX", "NUL"} | {f"COM{i}" for i in range(1, 10)} | {
+    f"LPT{i}" for i in range(1, 10)
+}
+
+
+def _safe_download_name(name: str) -> str:
+    """净化云端文件名，阻止路径穿越与 Windows 非法/保留文件名。"""
+    if not isinstance(name, str):
+        name = str(name or "")
+    raw = name.replace("\\", "/")
+    base = raw.rsplit("/", 1)[-1]
+    if base in ("", ".", ".."):
+        raise ValueError(f"非法下载文件名: {name!r}")
+    cleaned = "".join(
+        "_" if (ch in '<>:"/\\|?*' or ord(ch) < 32) else ch
+        for ch in base
+    )
+    cleaned = cleaned.rstrip(" .")
+    if cleaned in ("", ".", ".."):
+        raise ValueError(f"非法下载文件名: {name!r}")
+    stem = cleaned.split(".", 1)[0].upper()
+    if stem in _WIN_RESERVED_NAMES:
+        cleaned = "_" + cleaned
+    return cleaned
+
+
+def _safe_join_under(base_dir: str, name: str) -> str:
+    """在 base_dir 下安全拼接单层文件名；越界/穿越一律抛 ValueError。"""
+    safe_name = _safe_download_name(name)
+    base_abs = os.path.abspath(base_dir)
+    final_path = os.path.abspath(os.path.join(base_abs, safe_name))
+    try:
+        common = os.path.commonpath([base_abs, final_path])
+    except ValueError:
+        raise ValueError(f"下载路径越界: {name!r}")
+    if common != base_abs or final_path == base_abs:
+        raise ValueError(f"下载路径越界: {name!r}")
+    return final_path
+
+
+def _safe_file_component(text: str, fallback: str = "item") -> str:
+    """净化单个文件名组成部分（保留中文/空格语义，非法字符替换为下划线）。"""
+    s = str(text or "").strip()
+    s = "".join(
+        "_" if (ch in '<>:"/\\|?*' or ord(ch) < 32) else ch
+        for ch in s
+    )
+    s = s.strip(" .")
+    if not s:
+        s = fallback
+    return s
+
+
+_CAM_ORPHAN_RE = re.compile(
+    r"^cam__(?P<dev>.+?)__(?P<day>\d{4}-\d{2}-\d{2})__(?P<span_name>\d{4,6}-\d{4,6})__(?P<mac>.+?)_(?P<a>\d+)_(?P<b>\d+)\.mp4$"
+)
+_FAILED_ORPHAN_RE = re.compile(
+    r"^(?P<day>\d{4}-\d{2}-\d{2})_(?P<dev>.+?)_(?P<span_name>\d{4,6}-\d{4,6})__(?P<mac>.+?)_(?P<a>\d+)_(?P<b>\d+)\.mp4$"
+)
+_BK_ORPHAN_RE = re.compile(
+    r"^bk_(?P<mac>.+?)_(?P<a>\d+)_(?P<b>\d+)\.mp4$"
+)
+_GENERIC_ORPHAN_RE = re.compile(
+    r"^.+?__(?P<mac>.+?)_(?P<a>\d+)_(?P<b>\d+)\.mp4$"
+)
+
+
+class _OrphanMatch:
+    """兼容 re.Match 的轻量对象（供 _ORPHAN_RE 统一两种缓存文件名格式）。"""
+
+    def __init__(self, kind: str, groups: dict, raw: str):
+        self.kind = kind
+        self._groups = dict(groups)
+        self._raw = str(raw)
+
+    def group(self, name=None, default=None):
+        if name is None or name == 0:
+            return self._raw
+        if isinstance(name, int):
+            keys = ["dev", "day", "span_name", "mac", "a", "b"]
+            return self._groups.get(keys[name - 1], default)
+        return self._groups.get(name, default)
+
+    def groupdict(self):
+        return dict(self._groups)
+
+    def groups(self):
+        keys = ["dev", "day", "span_name", "mac", "a", "b"]
+        return tuple(self._groups.get(k) for k in keys)
+
+
+class _OrphanMatcher:
+    """兼容 pending_uploads 旧格式、新可读失败命名格式与 bk_* 旧文件名。"""
+
+    def match(self, filename: str):
+        fn = str(filename or "")
+        m = _CAM_ORPHAN_RE.match(fn)
+        if m:
+            return _OrphanMatch("cam", m.groupdict(), fn)
+        m = _FAILED_ORPHAN_RE.match(fn)
+        if m:
+            return _OrphanMatch("failed", m.groupdict(), fn)
+        m = _BK_ORPHAN_RE.match(fn)
+        if m:
+            g = m.groupdict()
+            try:
+                a = int(g.get("a") or 0)
+            except (TypeError, ValueError):
+                a = 0
+            if a > 0:
+                try:
+                    b = int(g.get("b") or (a + 1800))
+                except (TypeError, ValueError):
+                    b = a + 1800
+                g["day"] = time.strftime("%Y-%m-%d", time.localtime(a))
+                g["span_name"] = time.strftime("%H%M", time.localtime(a)) + "-" + time.strftime(
+                    "%H%M", time.localtime(b if b > a else a + 1800)
+                )
+            else:
+                g["day"] = time.strftime("%Y-%m-%d")
+                g["span_name"] = "0000-0000"
+            g.setdefault("dev", "摄像头")
+            return _OrphanMatch("bk", g, fn)
+        m = _GENERIC_ORPHAN_RE.match(fn)
+        if m:
+            g = m.groupdict()
+            try:
+                a = int(g.get("a") or 0)
+                b = int(g.get("b") or 0)
+            except (TypeError, ValueError):
+                a = b = 0
+            if a > 0:
+                g["day"] = time.strftime("%Y-%m-%d", time.localtime(a))
+                g["span_name"] = time.strftime("%H%M", time.localtime(a)) + "-" + time.strftime(
+                    "%H%M", time.localtime(b if b > a else a + 1800)
+                )
+            else:
+                g["day"] = time.strftime("%Y-%m-%d")
+                g["span_name"] = "0000-0000"
+            g.setdefault("dev", "摄像头")
+            return _OrphanMatch("failed", g, fn)
+        return None
+
+    def __getattr__(self, name):
+        # 保留类似 re.Pattern 的常用访问
+        if name == "pattern":
+            return "cam__...__YYYY-MM-DD__HHMM-HHMM__MAC_start_end.mp4"
+        raise AttributeError(name)
+
+
+def _parse_orphan_name(filename: str, fallback_ts: float = 0.0):
+    m = _ORPHAN_RE.match(filename)
+    if not m:
+        return None
+    g = m.groupdict()
+    kind = m.kind
+    try:
+        a = int(g.get("a") or 0)
+        b = int(g.get("b") or 0)
+    except (TypeError, ValueError):
+        return None
+    if kind == "bk" and (a <= 0 or b <= 0):
+        ft = float(fallback_ts or time.time())
+        a = int(ft) - 1800
+        b = int(ft)
+        g["a"], g["b"] = str(a), str(b)
+        g["day"] = time.strftime("%Y-%m-%d", time.localtime(ft))
+        g["span_name"] = time.strftime("%H%M", time.localtime(a)) + "-" + time.strftime(
+            "%H%M", time.localtime(b)
+        )
+    if a <= 0 and fallback_ts:
+        a = int(fallback_ts)
+        g["a"] = str(a)
+    if not g.get("day"):
+        ts = a if a > 0 else time.time()
+        g["day"] = time.strftime("%Y-%m-%d", time.localtime(ts))
+    if not g.get("span_name"):
+        ts = a if a > 0 else time.time()
+        g["span_name"] = time.strftime("%H%M", time.localtime(ts)) + "-" + time.strftime(
+            "%H%M", time.localtime(b if b > 0 else ts + 1800)
+        )
+    if not g.get("dev"):
+        g["dev"] = "摄像头"
+    g["a"], g["b"] = str(a), str(b)
+    return g
+
+
+_ORPHAN_RE = _OrphanMatcher()
+
+
 def _split_cloud_path(path: str) -> list[str]:
     p = _norm_cloud_path(path)
     if p == "/":
@@ -173,20 +364,23 @@ def _compute_file_hashes(local_path: str, check_interrupt: Optional[Callable[[],
 
 
 class CloudPathResolver:
-    """云端目录路径 ↔ fileId 缓存与原子建目录器。"""
+    """云端目录路径 ↔ fileId 缓存与原子建目录器（带容量上限 LRU 淘汰）。"""
+
+    DIR_CACHE_MAX = 500
+    PATH_ID_MAX = 5000
 
     def __init__(self, client: Yun139Client, ttl: float = 30.0):
         self.client = client
         self.ttl = ttl
         self._lock = threading.RLock()
         self._dir_cache: dict[str, tuple[float, list[dict]]] = {}
-        self._path_id: dict[str, str] = {"/": "/"}
+        self._path_id: OrderedDict[str, str] = OrderedDict([("/", "/")])
 
     def invalidate(self, parent_id: Optional[str] = None, cloud_path: Optional[str] = None):
         with self._lock:
             if parent_id is None and cloud_path is None:
                 self._dir_cache.clear()
-                self._path_id = {"/": "/"}
+                self._path_id = OrderedDict([("/", "/")])
                 return
             if parent_id:
                 self._dir_cache.pop(parent_id, None)
@@ -196,15 +390,35 @@ class CloudPathResolver:
                     if k == norm or k.startswith(norm.rstrip("/") + "/"):
                         self._path_id.pop(k, None)
 
+    def _put_dir_cache_locked(self, parent_id: str, items: list[dict]):
+        now = time.time()
+        self._dir_cache[parent_id] = (now, list(items))
+        while len(self._dir_cache) > self.DIR_CACHE_MAX:
+            oldest = min(self._dir_cache, key=lambda k: self._dir_cache[k][0])
+            self._dir_cache.pop(oldest, None)
+
+    def _put_path_id_locked(self, path: str, file_id: str):
+        self._path_id[path] = file_id
+        self._path_id.move_to_end(path)
+        while len(self._path_id) > self.PATH_ID_MAX:
+            oldest = next(iter(self._path_id))
+            if oldest == "/":
+                self._path_id.move_to_end(oldest)
+                if len(self._path_id) <= 1:
+                    break
+                oldest = next(iter(self._path_id))
+            self._path_id.pop(oldest, None)
+
     def list_dir(self, parent_id: str = "/", force: bool = False) -> list[dict]:
         now = time.time()
         with self._lock:
             cached = self._dir_cache.get(parent_id)
             if not force and cached and now - cached[0] < self.ttl:
+                self._dir_cache[parent_id] = (now, cached[1])
                 return list(cached[1])
         items = self.client.list_dir(parent_id)
         with self._lock:
-            self._dir_cache[parent_id] = (time.time(), list(items))
+            self._put_dir_cache_locked(parent_id, items)
         return list(items)
 
     def resolve_folder(self, cloud_path: str, create: bool = False) -> Optional[str]:
@@ -214,6 +428,7 @@ class CloudPathResolver:
         with self._lock:
             cached_id = self._path_id.get(norm)
             if cached_id:
+                self._path_id.move_to_end(norm)
                 return cached_id
 
         cur_id = "/"
@@ -222,6 +437,8 @@ class CloudPathResolver:
             cur_path = f"{cur_path}/{seg}"
             with self._lock:
                 hit = self._path_id.get(cur_path)
+                if hit:
+                    self._path_id.move_to_end(cur_path)
             if hit:
                 cur_id = hit
                 continue
@@ -229,6 +446,7 @@ class CloudPathResolver:
             with self._lock:
                 hit = self._path_id.get(cur_path)
                 if hit:
+                    self._path_id.move_to_end(cur_path)
                     cur_id = hit
                     continue
                 items = self.list_dir(cur_id, force=False)
@@ -244,7 +462,7 @@ class CloudPathResolver:
                     )
                 if found is not None:
                     cur_id = found["fileId"]
-                    self._path_id[cur_path] = cur_id
+                    self._put_path_id_locked(cur_path, cur_id)
                     continue
                 if not create:
                     return None
@@ -253,7 +471,7 @@ class CloudPathResolver:
                     raise Yun139Error("MKDIR", f"创建目录失败: {cur_path}")
                 self._dir_cache.pop(cur_id, None)
                 cur_id = new_id
-                self._path_id[cur_path] = cur_id
+                self._put_path_id_locked(cur_path, cur_id)
         return cur_id
 
 
@@ -331,6 +549,7 @@ class DirectUploadJournal:
             if existing and existing.get("size") == int(size):
                 # 已有同任务记录：保留已有 sha256/file_id/upload_id/parts_done，仅更新元数据
                 existing["account"] = account or existing.get("account") or ""
+                existing["local_path"] = os.path.abspath(local_path)
                 existing["cloud_dir"] = norm_dir
                 existing["cloud_name"] = cloud_name
                 existing["cloud_path"] = cloud_path
@@ -376,6 +595,19 @@ class DirectUploadJournal:
                 t["sha256"] = sha256
                 t["updated"] = time.time()
                 self._flush_locked()
+
+    def update_local_path(self, key: str, new_local_path: str):
+        """原子更新续传账本的 local_path，完整保留 file_id/upload_id/parts_done/sha256 断点进度。"""
+        if not key or not new_local_path:
+            return False
+        with self._lock:
+            t = self.tasks.get(key)
+            if not t:
+                return False
+            t["local_path"] = os.path.abspath(new_local_path)
+            t["updated"] = time.time()
+            self._flush_locked()
+            return True
 
     def update_backup_meta(self, key: str, backup_meta: Optional[dict]):
         with self._lock:
@@ -717,6 +949,13 @@ class TransferBoard:
                 t["total"] = int(total or 0)
                 t["updated"] = time.time()
 
+    def set_local_path(self, tid: int, local_path: str):
+        with self._lock:
+            t = self._tasks.get(tid)
+            if t:
+                t["local_path"] = str(local_path or "")
+                t["updated"] = time.time()
+
     def set_state(self, tid: int, state: str, note: str = ""):
         with self._lock:
             t = self._tasks.get(tid)
@@ -953,10 +1192,8 @@ class TransferBoard:
 class DirectTransferEngine:
     """移动云盘直传上传/下载引擎（无需挂载盘，全链路崩溃断点续传）。"""
 
-    # 孤儿监控缓存文件名格式：cam__<dev>__<YYYY-MM-DD>__<HHMM-HHMM或HHMMSS-HHMMSS>__<mac>_<a>_<b>.mp4
-    _ORPHAN_RE = re.compile(
-        r"^cam__(?P<dev>.+?)__(?P<day>\d{4}-\d{2}-\d{2})__(?P<span_name>\d{4,6}-\d{4,6})__(?P<mac>.+?)_(?P<a>\d+)_(?P<b>\d+)\.mp4$"
-    )
+    # 兼容旧测试与原有调用：支持 cam__ / 可读失败文件名 / bk_* 三种缓存命名
+    _ORPHAN_RE = _ORPHAN_RE
 
     def __init__(
         self,
@@ -966,16 +1203,20 @@ class DirectTransferEngine:
         max_workers: int = 2,
         log_cb: Optional[Callable[[str], None]] = None,
         on_backup_recovered_done: Optional[Callable[[dict, dict], None]] = None,
+        on_backup_upload_failed: Optional[Callable[[dict, str, str], None]] = None,
     ):
         self.data_dir = data_dir
         self.board = board
         self.client_getter = client_getter
         self.log_cb = log_cb or (lambda msg: log.info("%s", msg))
         self.on_backup_recovered_done = on_backup_recovered_done
+        self.on_backup_upload_failed = on_backup_upload_failed
         self.on_cloud_auth_lost: Optional[Callable[[str], None]] = None
 
         self.staging_dir = os.path.join(data_dir, "pending_uploads")
+        self.failed_dir = os.path.join(data_dir, "failed_uploads")
         os.makedirs(self.staging_dir, exist_ok=True)
+        os.makedirs(self.failed_dir, exist_ok=True)
         self.journal = DirectUploadJournal(os.path.join(data_dir, "direct_upload_journal.json"))
         self.dl_journal = DirectDownloadJournal(os.path.join(data_dir, "direct_download_journal.json"))
 
@@ -1048,8 +1289,24 @@ class DirectTransferEngine:
         self._stop = True
         with self._workers_cv:
             self._workers_cv.notify_all()
-        self.journal.flush()
-        self.board.stats.flush()
+        try:
+            self.journal.flush()
+            self.board.stats.flush()
+        except Exception:
+            pass
+        with self._workers_lock:
+            workers = list(self._workers)
+            self._workers = []
+        for _ in workers:
+            try:
+                self._q.put_nowait(None)
+            except Exception:
+                pass
+        for th in workers:
+            try:
+                th.join(timeout=2.0)
+            except Exception:
+                pass
 
     def get_resolver(self, client: Yun139Client) -> CloudPathResolver:
         acc = getattr(client, "account", "") or str(id(client))
@@ -1078,82 +1335,291 @@ class DirectTransferEngine:
                 raise TransferPaused("任务已暂停")
 
     def cache_summary(self) -> dict:
-        """返回当前本地待上传缓存的文件数与总字节数。"""
+        """返回当前本地待上传缓存的文件数与总字节数（pending_uploads + failed_uploads）。"""
         info = self.journal.cache_summary()
         staged_files = 0
         staged_bytes = 0
+        failed_files = 0
+        failed_bytes = 0
+        for directory, is_failed in ((self.staging_dir, False), (self.failed_dir, True)):
+            try:
+                for fn in os.listdir(directory):
+                    fp = os.path.join(directory, fn)
+                    if os.path.isfile(fp):
+                        sz = os.path.getsize(fp)
+                        if is_failed:
+                            failed_files += 1
+                            failed_bytes += sz
+                        else:
+                            staged_files += 1
+                            staged_bytes += sz
+            except OSError:
+                pass
+        info["staged_files"] = staged_files + failed_files
+        info["staged_bytes"] = staged_bytes + failed_bytes
+        info["pending_files"] = staged_files
+        info["pending_bytes"] = staged_bytes
+        info["failed_files"] = failed_files
+        info["failed_bytes"] = failed_bytes
+        return info
+
+    def _build_failed_filename(self, backup_meta: dict, old_path: str) -> str:
+        """生成直观可读且 Windows 安全的失败待补文件名。"""
+        meta = dict(backup_meta or {})
+        if not meta:
+            pm = _parse_orphan_name(os.path.basename(str(old_path or "")), time.time())
+            if pm:
+                meta = {
+                    "mac": pm.get("mac"),
+                    "start": int(pm.get("a") or 0),
+                    "end": int(pm.get("b") or 0),
+                    "name": pm.get("dev"),
+                    "day": pm.get("day"),
+                }
         try:
-            for fn in os.listdir(self.staging_dir):
-                fp = os.path.join(self.staging_dir, fn)
+            a = int(meta.get("start") or 0)
+            b = int(meta.get("end") or 0)
+        except (TypeError, ValueError):
+            a = b = 0
+        if a > 0:
+            day = str(meta.get("day") or "") or time.strftime("%Y-%m-%d", time.localtime(a))
+            span = time.strftime("%H%M", time.localtime(a)) + "-" + time.strftime(
+                "%H%M", time.localtime(b if b > 0 else a + 1800)
+            )
+        else:
+            day = str(meta.get("day") or "") or time.strftime("%Y-%m-%d", time.localtime())
+            span = time.strftime("%H%M", time.localtime()) + "-" + time.strftime(
+                "%H%M", time.localtime(time.time() + 1800)
+            )
+        name = _safe_file_component(meta.get("name") or meta.get("device") or "摄像头", "camera")
+        mac = _safe_file_component(meta.get("mac") or "dev", "dev")
+        raw = f"{day}_{name}_{span}__{mac}_{max(0, a)}_{max(0, b)}.mp4"
+        try:
+            safe = _safe_download_name(raw)
+        except ValueError:
+            safe = f"{day}_{name}_{span}__{mac}.mp4"
+        if not safe.lower().endswith(".mp4"):
+            safe += ".mp4"
+        if len(safe) > 180:
+            stem, ext = os.path.splitext(safe)
+            safe = stem[:176] + ext
+        return safe
+
+    def _move_backup_to_failed(self, old_path: str, backup_meta: dict) -> str:
+        """将失败监控 MP4 从 pending_uploads 原子移动到 failed_uploads（跨卷回退 shutil.move）。"""
+        old_abs = os.path.abspath(str(old_path or ""))
+        if not old_abs or not os.path.isfile(old_abs):
+            return old_abs
+
+        def _inside(path: str, parent: str) -> bool:
+            try:
+                return os.path.commonpath([os.path.abspath(path), os.path.abspath(parent)]) == os.path.abspath(parent)
+            except ValueError:
+                return False
+
+        if _inside(old_abs, self.failed_dir):
+            return old_abs
+        try:
+            os.makedirs(self.failed_dir, exist_ok=True)
+        except OSError:
+            return old_abs
+        base = self._build_failed_filename(backup_meta, old_abs)
+        dst = os.path.join(self.failed_dir, base)
+        if os.path.abspath(dst) != old_abs and os.path.exists(dst):
+            stem, ext = os.path.splitext(base)
+            i = 2
+            while os.path.exists(os.path.join(self.failed_dir, f"{stem}_{i}{ext}")):
+                i += 1
+            dst = os.path.join(self.failed_dir, f"{stem}_{i}{ext}")
+        try:
+            try:
+                os.replace(old_abs, dst)
+            except OSError:
+                shutil.move(old_abs, dst)
+            return os.path.abspath(dst)
+        except Exception as exc:
+            log.warning("移动失败缓存到 failed_uploads 失败，保留原路径: %s", exc)
+            return old_abs
+
+    def pending_cache_bytes(self) -> int:
+        """统计 pending_uploads 与 failed_uploads 两目录的文件总字节数。"""
+        total = 0
+        for directory in (self.staging_dir, self.failed_dir):
+            try:
+                for fn in os.listdir(directory):
+                    fp = os.path.join(directory, fn)
+                    if os.path.isfile(fp):
+                        try:
+                            total += os.path.getsize(fp)
+                        except OSError:
+                            pass
+            except OSError:
+                pass
+        return total
+
+    def get_failed_folder_stats(self) -> dict:
+        files = 0
+        total = 0
+        try:
+            for fn in os.listdir(self.failed_dir):
+                fp = os.path.join(self.failed_dir, fn)
                 if os.path.isfile(fp):
-                    staged_files += 1
-                    staged_bytes += os.path.getsize(fp)
+                    try:
+                        total += os.path.getsize(fp)
+                        files += 1
+                    except OSError:
+                        pass
         except OSError:
             pass
-        info["staged_files"] = staged_files
-        info["staged_bytes"] = staged_bytes
-        return info
+        return {"path": self.failed_dir, "file_count": files, "total_bytes": total}
+
+    def retry_all_failed_backups(self, mac: str = "") -> int:
+        """把所有失败/等待退避的备份上传任务立即重新投递上传；可按 MAC 过滤。"""
+        target_mac = str(mac or "").strip()
+        candidates: dict[int, dict] = {}
+        try:
+            journal_map = {t.get("key"): t for t in self.journal.pending_tasks()}
+        except Exception:
+            journal_map = {}
+        try:
+            board_rows = self.board.snapshot(scope="backup")
+        except Exception:
+            board_rows = []
+        with self._jobs_lock:
+            for tid, job in list(self._failed_jobs.items()):
+                if job.get("kind") == "upload" and job.get("scope") == "backup":
+                    candidates[tid] = job
+            for _ts, job in list(self._retry_backup_jobs):
+                if job.get("kind") == "upload" and job.get("scope") == "backup":
+                    candidates.setdefault(job.get("tid"), job)
+            # 兜底：内存失败队列丢失（例如刚重启/UI 跨线程场景）时从 board + journal 重建任务
+            for row in board_rows:
+                tid = row.get("id")
+                if tid in candidates or row.get("state") != "failed":
+                    continue
+                jt = journal_map.get(row.get("journal_key") or "")
+                if not jt:
+                    continue
+                lp = row.get("local_path") or jt.get("local_path") or ""
+                if not lp or not os.path.isfile(lp):
+                    continue
+                candidates[tid] = {
+                    "kind": "upload",
+                    "tid": tid,
+                    "jkey": row.get("journal_key") or jt.get("key") or "",
+                    "local_path": lp,
+                    "cloud_dir_path": jt.get("cloud_dir") or "/",
+                    "cloud_name": jt.get("cloud_name") or os.path.basename(lp),
+                    "parent_id": jt.get("parent_id") or None,
+                    "account": jt.get("account") or None,
+                    "overwrite_mode": jt.get("overwrite_mode") or "skip_if_larger",
+                    "scope": "backup",
+                    "delete_local_on_success": bool(jt.get("delete_local_on_success", True)),
+                    "backup_meta": dict(jt.get("backup_meta") or {}),
+                }
+            if not candidates:
+                return 0
+            triggered = []
+            for tid, job in candidates.items():
+                bm = job.get("backup_meta") or {}
+                jmac = str(bm.get("mac") or "")
+                task = self.board.get_task(tid) or {}
+                tmac = str((task.get("name") or ""))
+                if target_mac and jmac != target_mac and target_mac not in tmac and target_mac not in str(job.get("local_path") or ""):
+                    continue
+                if task and task.get("state") != "failed":
+                    continue
+                if self._is_job_queued_or_running(tid, job.get("jkey") or ""):
+                    continue
+                local_path = job.get("local_path") or ""
+                if not local_path or not os.path.isfile(local_path):
+                    continue
+                self._failed_jobs.pop(tid, None)
+                self._retry_backup_jobs = [
+                    (ts_r, rj) for ts_r, rj in self._retry_backup_jobs if rj.get("tid") != tid
+                ]
+                self.board.request_resume(tid)
+                self.board.set_state(tid, "queued", note="手动一键重传失败缓存")
+                job["retry_n"] = 0
+                if job.get("jkey"):
+                    self._active_jkeys.add(job["jkey"])
+                self._q.put(job)
+                triggered.append(tid)
+            return len(triggered)
 
     # ---------------- 崩溃重启自动恢复 ----------------
 
     def recover_pending_tasks(self, default_cloud_root: str = "/摄像头回放") -> dict:
-        """软件启动时调用：自动恢复上次崩溃/退出前尚未传完的本地缓存文件与下载任务。"""
-        # 1) 认领 pending_uploads/ 里可能因极端断电未写入账本的孤儿监控视频
+        """软件启动时调用：自动恢复 pending_uploads 与 failed_uploads 中的未完成上传及下载任务。"""
+        # 1) 认领 pending_uploads / failed_uploads 中因极端断电未写入账本的孤儿监控视频
         known_locals = {os.path.abspath(t.get("local_path") or "") for t in self.journal.pending_tasks()}
         adopted = 0
         try:
             now_ts = time.time()
-            for fn in sorted(os.listdir(self.staging_dir)):
-                fp = os.path.abspath(os.path.join(self.staging_dir, fn))
-                if not os.path.isfile(fp) or fp in known_locals:
+            for scan_dir, in_failed_dir in ((self.staging_dir, False), (self.failed_dir, True)):
+                try:
+                    names = sorted(os.listdir(scan_dir))
+                except OSError:
                     continue
-                sz = os.path.getsize(fp)
-                m = self._ORPHAN_RE.match(fn)
-                if not m:
-                    # 超过 1 小时且不在账本中的非合法残留临时文件，直接清理防缓存堆积
+                for fn in names:
+                    fp = os.path.abspath(os.path.join(scan_dir, fn))
+                    if not os.path.isfile(fp) or fp in known_locals:
+                        continue
                     try:
-                        if now_ts - os.path.getmtime(fp) > 3600:
-                            self._safe_remove(fp)
+                        sz = os.path.getsize(fp)
+                        mtime = os.path.getmtime(fp)
                     except OSError:
-                        pass
-                    continue
-                if sz < 32 * 1024:
-                    # 小于 32KB 的损坏残片直接丢弃，防止永久卡死缓存
-                    self._safe_remove(fp)
-                    continue
-                job_key = f"{m.group('mac')}|{m.group('a')}|{m.group('b')}"
-                if self.is_backup_done and self.is_backup_done(job_key):
-                    # 已落云记账（仅因上次删文件瞬间锁冲突残留），直接删除不重复上传
-                    self._safe_remove(fp)
-                    continue
-                dev = m.group("dev")
-                day = m.group("day")
-                cname = f"{m.group('span_name')}.mp4"
-                cdir = f"{_norm_cloud_path(default_cloud_root)}/{dev}/{day}"
-                cpath = f"{cdir}/{cname}"
-                jkey = self.journal.make_key("", cpath, fp)
-                self.journal.register_intent(
-                    key=jkey,
-                    account="",
-                    local_path=fp,
-                    cloud_dir=cdir,
-                    cloud_name=cname,
-                    size=sz,
-                    scope="backup",
-                    overwrite_mode="skip_if_larger",
-                    delete_local_on_success=True,
-                    backup_meta={
-                        "job_key": job_key,
-                        "mac": m.group("mac"),
-                        "start": int(m.group("a")),
-                        "end": int(m.group("b")),
-                        "name": dev,
-                        "dur": max(0, int(m.group("b")) - int(m.group("a"))),
-                        "partial": False,
-                        "recovered": True,
-                    },
-                )
-                adopted += 1
+                        continue
+                    parsed = _parse_orphan_name(fn, mtime)
+                    if not parsed:
+                        # 超过 1 小时且不在账本中的非合法残留临时文件，直接清理防缓存堆积
+                        if not in_failed_dir:
+                            try:
+                                if now_ts - mtime > 3600:
+                                    self._safe_remove(fp)
+                            except OSError:
+                                pass
+                        continue
+                    if sz <= 0:
+                        continue
+                    if sz < 32 * 1024 and not in_failed_dir:
+                        # pending_uploads 中小于 32KB 的损坏残片直接丢弃，防止永久卡死缓存；
+                        # failed_uploads 是已明确标记失败待补目录，不因体积直接丢弃，全部认领待核对。
+                        self._safe_remove(fp)
+                        continue
+                    job_key = f"{parsed.get('mac')}|{parsed.get('a')}|{parsed.get('b')}"
+                    if self.is_backup_done and self.is_backup_done(job_key):
+                        # 已落云记账（仅因上次删文件瞬间锁冲突残留），直接删除不重复上传
+                        self._safe_remove(fp)
+                        continue
+                    dev = parsed.get("dev") or "摄像头"
+                    day = parsed.get("day") or time.strftime("%Y-%m-%d", time.localtime(mtime))
+                    cname = f"{parsed.get('span_name')}.mp4"
+                    cdir = f"{_norm_cloud_path(default_cloud_root)}/{dev}/{day}"
+                    cpath = f"{cdir}/{cname}"
+                    jkey = self.journal.make_key("", cpath, fp)
+                    self.journal.register_intent(
+                        key=jkey,
+                        account="",
+                        local_path=fp,
+                        cloud_dir=cdir,
+                        cloud_name=cname,
+                        size=sz,
+                        scope="backup",
+                        overwrite_mode="skip_if_larger",
+                        delete_local_on_success=True,
+                        backup_meta={
+                            "job_key": job_key,
+                            "mac": parsed.get("mac"),
+                            "start": int(parsed.get("a") or 0),
+                            "end": int(parsed.get("b") or 0),
+                            "name": dev,
+                            "dur": max(0, int(parsed.get("b") or 0) - int(parsed.get("a") or 0)),
+                            "partial": False,
+                            "recovered": True,
+                        },
+                    )
+                    adopted += 1
         except OSError:
             pass
 
@@ -1171,6 +1637,8 @@ class DirectTransferEngine:
             bm = dict(t.get("backup_meta") or {})
             if scope == "backup" or bm:
                 bm["recovered"] = True
+                bm.setdefault("local_path", t["local_path"])
+                bm.setdefault("source", "recovered")
                 self.journal.update_backup_meta(jkey, bm)
             else:
                 bm = None
@@ -1338,7 +1806,8 @@ class DirectTransferEngine:
                             try:
                                 self.on_backup_recovered_done(backup_meta, skip_res)
                             except Exception as cb_exc:
-                                log.warning("回写监控归档账本失败: %s", cb_exc)
+                                log.warning("回写监控归档账本失败，保留本地缓存与续传账本待补账: %s", cb_exc)
+                                raise
                         self.journal.finish(jkey)
                         if delete_local_on_success:
                             self._safe_remove(local_path)
@@ -1418,7 +1887,20 @@ class DirectTransferEngine:
                         put_timing=put_timing,
                     )
                     self._check_tid(tid, check_interrupt)
-                    client.complete_upload(file_id, upload_id, hashes)
+                    try:
+                        client.complete_upload(file_id, upload_id, hashes)
+                    except TokenExpiredError:
+                        raise
+                    except Exception as complete_exc:
+                        if self._cloud_file_verified(client, target_parent_id, file_id, size):
+                            log.warning(
+                                "续传 complete_upload 异常但云端已存在完整 fileId+size，按成功处理: %s",
+                                complete_exc,
+                            )
+                        else:
+                            raise
+                except TokenExpiredError:
+                    raise
                 except (TransferPaused, TransferCancelled):
                     raise
                 except Exception as exc:
@@ -1487,8 +1969,14 @@ class DirectTransferEngine:
                     client.complete_upload(file_id, upload_id, hashes)
 
             # 5) 覆盖模式下落名 + 先回写监控归档账本再清本地暂存缓存（严格先记账后删缓存，杜绝临界崩溃丢账）
+            actual_name = name
             if overwrite_mode in ("skip_if_larger", "overwrite") and file_id:
-                self._settle_cloud_name(client, file_id, target_parent_id, name)
+                settled = self._settle_cloud_name(client, file_id, target_parent_id, name)
+                if settled:
+                    actual_name = settled
+            actual_cloud_path = (
+                f"/{actual_name}" if norm_dir == "/" else f"{norm_dir}/{actual_name}"
+            )
 
             put_started = float(put_timing.get("start") or 0.0)
             put_finished = float(put_timing.get("end") or 0.0)
@@ -1502,8 +1990,8 @@ class DirectTransferEngine:
                 "size": size,
                 "rapid": rapid,
                 "skipped": False,
-                "cloud_path": cloud_path,
-                "name": name,
+                "cloud_path": actual_cloud_path,
+                "name": actual_name,
                 "put_elapsed": put_elapsed,
                 "put_started": put_started,
                 "put_finished": put_finished,
@@ -1512,7 +2000,8 @@ class DirectTransferEngine:
                 try:
                     self.on_backup_recovered_done(backup_meta, result)
                 except Exception as cb_exc:
-                    log.warning("回写监控归档账本失败: %s", cb_exc)
+                    log.warning("回写监控归档账本失败，保留本地缓存与续传账本待补账: %s", cb_exc)
+                    raise
 
             self.journal.finish(jkey)
             if delete_local_on_success:
@@ -1668,6 +2157,8 @@ class DirectTransferEngine:
         for k in range(attempts):
             if k:
                 time.sleep(min(8, 2 ** k))
+            sess = None
+            resp = None
             try:
                 sess = requests.Session()
                 sess.trust_env = False
@@ -1695,18 +2186,50 @@ class DirectTransferEngine:
                 raise
             except Exception as exc:
                 last = exc
+            finally:
+                if resp is not None:
+                    try:
+                        resp.close()
+                    except Exception:
+                        pass
+                if sess is not None:
+                    try:
+                        sess.close()
+                    except Exception:
+                        pass
         raise last if last else Yun139Error("PUT", "分片上传失败")
 
-    def _settle_cloud_name(self, client: Yun139Client, new_fid: str, parent_fid: str, name: str):
+    def _connect_cloud_file(self, client: Yun139Client, parent_fid: str, file_id: str, size: int) -> bool:
+        try:
+            for it in client.list_dir(parent_fid):
+                if it.get("fileId") == file_id and int(it.get("size") or 0) == int(size):
+                    return True
+        except Exception as exc:
+            log.warning("核验云端文件存在失败: %s", exc)
+        return False
+
+    # 向后兼容/可读别名
+    def _cloud_file_verified(self, client: Yun139Client, parent_fid: str, file_id: str, size: int) -> bool:
+        return self._connect_cloud_file(client, parent_fid, file_id, size)
+
+    def _settle_cloud_name(self, client: Yun139Client, new_fid: str, parent_fid: str, name: str) -> Optional[str]:
+        last_seen: Optional[str] = None
         for i in range(6):
             try:
                 items = client.list_dir(parent_fid)
-            except Exception:
+            except Exception as exc:
+                log.warning("云端落名核验 list_dir 失败（第 %d/6 次）: %s", i + 1, exc)
                 time.sleep(0.5)
                 continue
             me = next((it for it in items if it.get("fileId") == new_fid), None)
-            if me is None or me.get("name") == name:
-                return
+            if me is None:
+                log.warning("云端落名核验：新文件 %s 暂未在目标目录可见（第 %d/6 次）", new_fid, i + 1)
+                time.sleep(0.5 + 0.2 * i)
+                continue
+            last_seen = me.get("name") or last_seen
+            if me.get("name") == name:
+                return name
+            # 仅确认 new_fid 已在目标目录可见后，才处理同名冲突旧文件
             conflict = next(
                 (it for it in items if it.get("name") == name and it.get("fileId") != new_fid),
                 None,
@@ -1714,14 +2237,20 @@ class DirectTransferEngine:
             if conflict is not None:
                 try:
                     client.trash([conflict["fileId"]])
-                except Yun139Error:
-                    pass
+                    log.info("云端落名：已将同名冲突旧文件移入回收站 %s", conflict.get("fileId"))
+                except Yun139Error as exc:
+                    log.warning("云端落名：清理同名冲突旧文件失败 %s: %s", conflict.get("fileId"), exc)
                 time.sleep(0.6)
             try:
                 client.rename(new_fid, name)
-            except Yun139Error:
-                pass
+            except Yun139Error as exc:
+                log.warning("云端落名：重命名失败（第 %d/6 次）%s -> %s: %s", i + 1, new_fid, name, exc)
             time.sleep(0.5 + 0.3 * i)
+        log.warning(
+            "云端落名最终失败：目标名 %s 未恢复（new_fid=%s，实际可见名=%s），请检查云端文件",
+            name, new_fid, last_seen or "未知",
+        )
+        return last_seen
 
     # ---------------- 核心同步直传下载（支持 Range 断点续传） ----------------
 
@@ -1739,7 +2268,8 @@ class DirectTransferEngine:
     ) -> str:
         client = self._get_client(account)
         os.makedirs(local_dir, exist_ok=True)
-        final_path = os.path.join(local_dir, name)
+        name = _safe_download_name(name)
+        final_path = _safe_join_under(local_dir, name)
         part_path = final_path + ".downloading"
         dkey = dl_key or self.dl_journal.register(file_id, name, size, local_dir, cloud_path, client.account)
 
@@ -1777,17 +2307,17 @@ class DirectTransferEngine:
                 if existing > 0:
                     headers["Range"] = f"bytes={existing}-"
                     mode = "ab"
+                sess = None
+                resp = None
                 try:
                     sess = requests.Session()
                     sess.trust_env = False
                     resp = sess.get(url, headers=headers, timeout=(15, 60), stream=True)
                     if resp.status_code == 416:
                         existing = 0
-                        resp.close()
                         continue
                     if resp.status_code not in (200, 206):
                         last_err = Yun139Error("DL", f"下载失败 HTTP {resp.status_code}", resp.status_code)
-                        resp.close()
                         if resp.status_code in (403, 410, 429) or resp.status_code >= 500:
                             continue
                         raise last_err
@@ -1818,7 +2348,6 @@ class DirectTransferEngine:
                             f.write(chunk)
                             done += len(chunk)
                             self.board.set_done(tid, done, delta_bytes=len(chunk))
-                    resp.close()
                     existing = done
                     if size > 0 and done < size:
                         last_err = Yun139Error("DL", f"下载未完整 ({done}/{size})，自动续传")
@@ -1832,6 +2361,17 @@ class DirectTransferEngine:
                 except Exception as exc:
                     last_err = exc
                     existing = os.path.getsize(part_path) if os.path.isfile(part_path) else 0
+                finally:
+                    if resp is not None:
+                        try:
+                            resp.close()
+                        except Exception:
+                            pass
+                    if sess is not None:
+                        try:
+                            sess.close()
+                        except Exception:
+                            pass
             raise last_err if last_err else Yun139Error("DL", "下载失败")
         except TransferPaused:
             self.board.set_state(tid, "paused", note="已暂停（已保留断点）")
@@ -2008,13 +2548,15 @@ class DirectTransferEngine:
         account: Optional[str] = None,
         scope: str = "normal",
     ) -> int:
+        name = _safe_download_name(name)
+        local_path = _safe_join_under(local_dir, name)
         dkey = self.dl_journal.register(file_id, name, size, local_dir, cloud_path, account or "")
         tid = self.board.begin(
             direction="下载",
             name=name,
             total=size,
             cloud_path=cloud_path,
-            local_path=os.path.join(local_dir, name),
+            local_path=local_path,
             scope=scope,
             state="queued",
             account=account or "",
@@ -2046,6 +2588,8 @@ class DirectTransferEngine:
     ) -> int:
         client = self._get_client(account)
         count = 0
+        safe_root = _safe_download_name(folder_name)
+        root_local = _safe_join_under(local_parent_dir, safe_root)
 
         def _walk(fid: str, cur_local: str, cur_cloud: str):
             nonlocal count
@@ -2054,8 +2598,10 @@ class DirectTransferEngine:
                 nm = it.get("name") or ""
                 if not nm:
                     continue
+                safe_nm = _safe_download_name(nm)
                 if it.get("type") == "folder":
-                    _walk(it["fileId"], os.path.join(cur_local, nm), f"{cur_cloud}/{nm}")
+                    child_local = _safe_join_under(cur_local, safe_nm)
+                    _walk(it["fileId"], child_local, f"{cur_cloud}/{nm}")
                 else:
                     self.enqueue_download_file(
                         file_id=it["fileId"],
@@ -2068,7 +2614,7 @@ class DirectTransferEngine:
                     )
                     count += 1
 
-        _walk(folder_id, os.path.join(local_parent_dir, folder_name), f"{cloud_prefix}/{folder_name}")
+        _walk(folder_id, root_local, f"{cloud_prefix}/{folder_name}")
         return count
 
     def pause_task(self, tid: int) -> bool:
@@ -2228,6 +2774,16 @@ class DirectTransferEngine:
                 job = self._q.get(timeout=0.5)
             except queue.Empty:
                 continue
+            if job is None:
+                self._q.task_done()
+                continue
+            if self._stop:
+                try:
+                    self._q.put_nowait(job)
+                except Exception:
+                    pass
+                self._q.task_done()
+                continue
             tid = job["tid"]
             jkey = job.get("jkey") or ""
             if self.board.is_cancelled(tid):
@@ -2311,24 +2867,38 @@ class DirectTransferEngine:
                     if jkey:
                         self._active_jkeys.discard(jkey)
             except Exception as exc:
+                if jkey:
+                    with self._jobs_lock:
+                        self._running_jkeys.discard(jkey)
                 if isinstance(exc, TokenExpiredError) and callable(self.on_cloud_auth_lost):
                     try:
                         self.on_cloud_auth_lost(str(exc))
                     except Exception:
                         pass
                 if job["kind"] == "upload" and job.get("scope") == "backup" and not self.board.is_cancelled(tid):
+                    failed_local = self._move_backup_to_failed(job.get("local_path") or "", job.get("backup_meta") or {})
+                    if jkey:
+                        self.journal.update_local_path(jkey, failed_local)
+                    job["local_path"] = failed_local
+                    self.board.set_local_path(tid, failed_local)
                     n = int(job.get("retry_n") or 0) + 1
                     job["retry_n"] = n
                     # 指数退避：30s -> 60s -> 120s -> 300s 封顶，无人值守断网恢复后自动续传完成
                     delay = float(getattr(self, "RETRY_BASE_SEC", 30.0)) * (2 ** min(n - 1, 4))
                     delay = min(300.0, delay)
-                    self.board.set_state(tid, "failed", note=f"{int(delay)}s后自动补传(第{n}次): {str(exc)[:80]}")
-                    self.log_cb(
-                        f"[直传] 监控上传任务 #{tid} 暂时失败（{int(delay)}s 后自动断点补传，第 {n} 次）: {exc}"
-                    )
                     with self._jobs_lock:
                         self._failed_jobs[tid] = job
                         self._retry_backup_jobs.append((time.time() + delay, job))
+                    self.board.set_state(tid, "failed", note=f"{int(delay)}s后自动补传(第{n}次): {str(exc)[:80]}")
+                    cb_fail = self.on_backup_upload_failed
+                    if callable(cb_fail):
+                        try:
+                            cb_fail(dict(job.get("backup_meta") or {}), str(exc), failed_local)
+                        except Exception as cb_exc:
+                            log.warning("on_backup_upload_failed callback err: %s", cb_exc)
+                    self.log_cb(
+                        f"[直传] 监控上传任务 #{tid} 暂时失败（{int(delay)}s 后自动断点补传，第 {n} 次）: {exc}"
+                    )
                 else:
                     self.log_cb(f"[直传] 任务 #{tid} 失败（已保留本地断点缓存，可重试或重启续传）: {exc}")
                     with self._jobs_lock:

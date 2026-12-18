@@ -4,15 +4,21 @@ import base64
 import hashlib
 import json
 import os
+import sys
 import tempfile
+import threading
 import time
+import types
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 import camera_backup
 import direct_transfer
 import token_store
+import ydkj_core
+import yun139_client
 
 
 class _FakeResponse:
@@ -194,6 +200,104 @@ class _FakeYdkjClient:
 
     def create_playback(self, mac, start_ms, end_ms):
         return {"url": "https://mock.komect.test/fake.m3u8"}
+
+
+def _load_cloud_fs_with_stubs():
+    """TASK-007 测试：无 WinFsp 环境下注入最小 winfspy 桩后导入 cloud_fs。"""
+    if "cloud_fs" in sys.modules:
+        return sys.modules["cloud_fs"]
+
+    class _BaseFileSystemOperations:
+        def __init__(self, *a, **kw):
+            pass
+
+    class _BaseFileContext:
+        def __init__(self, *a, **kw):
+            pass
+
+    class _FileSystem(_BaseFileSystemOperations):
+        def __init__(self, *a, **kw):
+            pass
+
+    class _NTStatusError(Exception):
+        def __init__(self, *a, **kw):
+            super().__init__(*a)
+
+    class _NTStatusObjectNameNotFound(Exception):
+        pass
+
+    class _NTStatusObjectNameCollision(Exception):
+        pass
+
+    class _NTStatusAccessDenied(Exception):
+        pass
+
+    class _NTStatusNotADirectory(Exception):
+        pass
+
+    class _NTStatusEndOfFile(Exception):
+        pass
+
+    class _NTStatusDirectoryNotEmpty(Exception):
+        pass
+
+    class _NTStatusDiskFull(Exception):
+        pass
+
+    class _SecurityDescriptor:
+        @classmethod
+        def from_string(cls, _s):
+            return SimpleNamespace(handle=0, size=0)
+
+    winfspy = types.ModuleType("winfspy")
+    winfspy.__path__ = []
+    winfspy.FileSystem = _FileSystem
+    winfspy.BaseFileSystemOperations = _BaseFileSystemOperations
+    winfspy.BaseFileContext = _BaseFileContext
+    winfspy.FILE_ATTRIBUTE = SimpleNamespace(
+        FILE_ATTRIBUTE_DIRECTORY=0x10,
+        FILE_ATTRIBUTE_NORMAL=0x80,
+        FILE_ATTRIBUTE_ARCHIVE=0x20,
+    )
+    winfspy.CREATE_FILE_CREATE_OPTIONS = SimpleNamespace(
+        FILE_DIRECTORY_FILE=0x1,
+        FILE_NON_DIRECTORY_FILE=0x40,
+    )
+    winfspy.NTStatusObjectNameNotFound = _NTStatusObjectNameNotFound
+    winfspy.NTStatusObjectNameCollision = _NTStatusObjectNameCollision
+    winfspy.NTStatusAccessDenied = _NTStatusAccessDenied
+    winfspy.NTStatusNotADirectory = _NTStatusNotADirectory
+    winfspy.NTStatusEndOfFile = _NTStatusEndOfFile
+    winfspy.NTStatusDirectoryNotEmpty = _NTStatusDirectoryNotEmpty
+    winfspy.NTStatusDiskFull = _NTStatusDiskFull
+
+    plumbing = types.ModuleType("winfspy.plumbing")
+    plumbing.__path__ = []
+    exceptions = types.ModuleType("winfspy.plumbing.exceptions")
+    exceptions.NTStatusError = _NTStatusError
+    status = types.ModuleType("winfspy.plumbing.status")
+    status.NTSTATUS = SimpleNamespace(STATUS_INTERNAL_ERROR=0xC0000001, STATUS_SUCCESS=0)
+    win32_filetime = types.ModuleType("winfspy.plumbing.win32_filetime")
+    win32_filetime.dt_to_filetime = lambda _dt: 0
+    win32_filetime.filetime_now = lambda: int(time.time() * 10000000) + 116444736000000000
+    win32_filetime.filetime_to_dt = lambda _ft: None
+    security_descriptor = types.ModuleType("winfspy.plumbing.security_descriptor")
+    security_descriptor.SecurityDescriptor = _SecurityDescriptor
+
+    winfspy.plumbing = plumbing
+    plumbing.exceptions = exceptions
+    plumbing.status = status
+    plumbing.win32_filetime = win32_filetime
+    plumbing.security_descriptor = security_descriptor
+    sys.modules["winfspy"] = winfspy
+    sys.modules["winfspy.plumbing"] = plumbing
+    sys.modules["winfspy.plumbing.exceptions"] = exceptions
+    sys.modules["winfspy.plumbing.status"] = status
+    sys.modules["winfspy.plumbing.win32_filetime"] = win32_filetime
+    sys.modules["winfspy.plumbing.security_descriptor"] = security_descriptor
+
+    import importlib
+    return importlib.import_module("cloud_fs")
 
 
 class CoreUnitTests(unittest.TestCase):
@@ -748,35 +852,131 @@ class CoreUnitTests(unittest.TestCase):
         self.assertFalse(done_f.exists())
 
     def test_probe_cameras_and_bitrate_auto_read(self):
-        """验证从移动爱家自动读取云存摄像头数量与实测码率（含新装无历史时自动10秒回放采样与清理）。"""
+        """TASK-005 E/G：逐台检测全部云存摄像头：历史归档 + 并发单台采样（兼容 start_time/end_time、优先白天段）、精准求和、明细完整、临时 .ts 清理与回退。"""
         yk = _FakeYdkjClient()
         yk.get_devices = lambda force=False: [
             {"mac_id": "M1", "mac_name": "客厅", "cloud_status": 1},
             {"mac_id": "M2", "mac_name": "门口", "cloud_status": 1},
-            {"mac_id": "M3", "mac_name": "无云存", "cloud_status": 0},
+            {"mac_id": "M3", "mac_name": "后院", "cloud_status": 1},
+            {"mac_id": "M4", "mac_name": "无云存", "cloud_status": 0},
         ]
+        day = int(time.mktime(time.strptime("2026-12-17 00:00:00", "%Y-%m-%d %H:%M:%S")))
+        night_a, night_b = day + 2 * 3600, day + 2 * 3600 + 1800
+        day_a, day_b = day + 10 * 3600, day + 10 * 3600 + 1800
+
+        def fake_channels(mac, start, end):
+            # 同时返回夜间段与白天段，且只使用 start_time/end_time 字段（验证字段兼容 + 优先白天）
+            return [
+                {"start_time": night_a, "end_time": night_b},
+                {"start_time": day_a, "end_time": day_b},
+            ]
+
+        yk.get_playback_channels = fake_channels
+        picked_pb = []
+        orig_pb = yk.create_playback
+        yk.create_playback = lambda mac, s, e: (picked_pb.append((mac, s // 1000, e // 1000)) or orig_pb(mac, s, e))
+
         mgr = camera_backup.CameraBackupManager(
             data_dir=str(self.base / "bk_probe"),
             yk=yk,
             transfer_engine=self.engine,
             ffmpeg_getter=lambda: "fake_ffmpeg",
         )
-        # 1) 新装无历史归档时，自动调用 _sample_live_playback_bps 实测码率
-        with mock.patch.object(mgr, "_sample_live_playback_bps", return_value=(160 * 1024.0, "爱家云回放实测(10秒样本)")):
-            res = mgr.probe_cameras_and_bitrate(sample_live=True)
-        self.assertTrue(res["ok"])
-        self.assertEqual(res["total_cameras"], 3)
-        self.assertEqual(res["cloud_cameras"], 2)
-        self.assertAlmostEqual(res["gb_per_hour"], round(160 * 1024.0 * 3600 / float(1 << 30), 2), places=2)
-        self.assertIn("爱家云回放实测", res["bitrate_source"])
+        # M1 有 600s+ 历史归档（125829 B/s ≈ 0.42 GB/h）；M2/M3 无历史，走并发实测
+        mgr.state["done"]["M1|1000|2800"] = {"bytes": 216 * 1024 * 1024, "cloud": "ok"}
+        m2_bps = 300 * 1024.0
+        m3_bps = 150 * 1024.0
 
-        # 2) 已有历史归档时，直接用历史真实归档码率，不再发采样请求
-        mgr.state["done"]["M1|1000|2800"] = {"bytes": 216 * 1024 * 1024, "cloud": "ok"}  # 1800s = 216MB -> 122.88KB/s
-        with mock.patch.object(mgr, "_sample_live_playback_bps", side_effect=AssertionError("不应触发采样")):
-            res2 = mgr.probe_cameras_and_bitrate(sample_live=True)
-        self.assertTrue(res2["ok"])
-        self.assertEqual(res2["cloud_cameras"], 2)
-        self.assertIn("历史归档实测", res2["bitrate_source"])
+        def fake_sample(mac, seconds=7):
+            bps = m2_bps if mac == "M2" else m3_bps
+            return bps, f"爱家云回放实测({seconds}秒样本)"
+
+        progress = []
+        with mock.patch.object(mgr, "_sample_one_camera_bps", side_effect=fake_sample):
+            res = mgr.probe_cameras_and_bitrate(
+                sample_live=True, progress_cb=lambda d, t, n="": progress.append((d, t, n))
+            )
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["total_cameras"], 4)
+        self.assertEqual(res["cloud_cameras"], 3)
+        self.assertEqual(res["probed_count"], 3)
+        self.assertEqual(len(res["per_camera"]), 3)
+        by_mac = {x["mac"]: x for x in res["per_camera"]}
+        self.assertEqual(by_mac["M1"]["source"], "历史归档实测")
+        self.assertIn("爱家云回放实测", by_mac["M2"]["source"])
+        self.assertIn("爱家云回放实测", by_mac["M3"]["source"])
+        self.assertAlmostEqual(by_mac["M1"]["bps"], 216 * 1024 * 1024 / 1800, delta=1.0)
+        self.assertAlmostEqual(by_mac["M2"]["bps"], m2_bps, delta=1.0)
+        self.assertAlmostEqual(by_mac["M3"]["bps"], m3_bps, delta=1.0)
+        expect_total = sum(x["gb_per_hour"] for x in res["per_camera"])
+        self.assertAlmostEqual(res["total_gb_per_hour"], round(expect_total, 2), places=2)
+        self.assertAlmostEqual(res["total_gb_per_day"], round(expect_total * 24.0, 1), places=1)
+        self.assertAlmostEqual(res["gb_per_hour"], round(expect_total / 3.0, 2), places=2)
+        self.assertIn("爱家云回放实测", res["bitrate_source"])
+        self.assertEqual(len(progress), 3)
+        self.assertEqual(progress[-1][0], 3)
+        self.assertEqual(progress[-1][1], 3)
+        self.assertIn("M2", mgr._probed_per_bps)
+        self.assertIn("M3", mgr._probed_per_bps)
+        # 无历史归档时 _bitrate_estimate 复用逐台采样缓存
+        mgr.state["done"].clear()
+        bps_est, per_est, src_est = mgr._bitrate_estimate()
+        self.assertIn("M2", per_est)
+        self.assertIn("M3", per_est)
+        self.assertIn("逐台", src_est)
+
+        # 真实单台采样路径：start_time/end_time 兼容 + 优先白天段 + 临时 .ts 立即清理
+        yk2 = _FakeYdkjClient()
+        yk2.get_playback_channels = fake_channels
+        picked2 = []
+        yk2.create_playback = lambda mac, s, e: (picked2.append((mac, s // 1000, e // 1000)) or orig_pb(mac, s, e))
+        mgr2 = camera_backup.CameraBackupManager(
+            data_dir=str(self.base / "bk_probe_single"),
+            yk=yk2,
+            transfer_engine=self.engine,
+            ffmpeg_getter=lambda: "fake_ffmpeg",
+        )
+
+        def fake_run(cmd, **kw):
+            ts = cmd[-1]
+            Path(ts).write_bytes(b"T" * (7 * 200 * 1024))
+            return 0, b"", b""
+
+        with mock.patch.object(mgr2, "_run_subprocess", side_effect=lambda cmd, **kw: fake_run(cmd, **kw)), \
+             mock.patch.object(mgr2, "_probe_video_codec", return_value=("h264", "aac", 7.0)):
+            bps, src = mgr2._sample_one_camera_bps("M2")
+        self.assertAlmostEqual(bps, 200 * 1024.0, delta=1024)
+        self.assertIn("爱家云回放实测", src)
+        self.assertEqual(picked2 and picked2[-1][0], "M2")
+        self.assertGreaterEqual(picked2[-1][1], day_a, "应优先选择白天时段（08:00-18:00）片段")
+        self.assertEqual([f for f in os.listdir(mgr2.tmp_dir) if f.endswith(".ts")], [])
+
+        # 单台采样失败回退到已测得其他摄像头均值；全部失败回退 0.45 GB/h 默认值
+        mgr3 = camera_backup.CameraBackupManager(
+            data_dir=str(self.base / "bk_probe_fallback"),
+            yk=yk,
+            transfer_engine=self.engine,
+            ffmpeg_getter=lambda: "fake_ffmpeg",
+        )
+        mgr3.state["done"]["M1|1000|2800"] = {"bytes": 216 * 1024 * 1024, "cloud": "ok"}
+        with mock.patch.object(mgr3, "_sample_one_camera_bps", return_value=(0.0, "")):
+            r_fb = mgr3.probe_cameras_and_bitrate(sample_live=True)
+        self.assertTrue(r_fb["ok"])
+        self.assertEqual(r_fb["probed_count"], 1)
+        fb = {x["mac"]: x for x in r_fb["per_camera"]}
+        self.assertEqual(fb["M2"]["source"], "回退均值估算")
+        self.assertAlmostEqual(fb["M2"]["bps"], fb["M1"]["bps"], delta=2.0)
+
+        mgr4 = camera_backup.CameraBackupManager(
+            data_dir=str(self.base / "bk_probe_default"),
+            yk=yk,
+            transfer_engine=self.engine,
+            ffmpeg_getter=lambda: "fake_ffmpeg",
+        )
+        with mock.patch.object(mgr4, "_sample_one_camera_bps", return_value=(0.0, "")):
+            r_def = mgr4.probe_cameras_and_bitrate(sample_live=True)
+        self.assertEqual(r_def["probed_count"], 0)
+        self.assertTrue(all(x["source"] == "默认估算(0.45 GB/h)" for x in r_def["per_camera"]))
 
     def test_ffmpeg_bundled_available(self):
         ff = camera_backup.find_ffmpeg()
@@ -1238,7 +1438,7 @@ class CoreUnitTests(unittest.TestCase):
             def _bitrate_estimate(self):
                 return self._gbh * (1 << 30) / 3600.0, {}, self._src
 
-            def probe_cameras_and_bitrate(self, sample_live=False):
+            def probe_cameras_and_bitrate(self, sample_live=False, progress_cb=None):
                 return {"ok": False, "msg": "测试静默"}
 
         mgr = _FakeMgr(0.10, "历史归档实测码率", {}, self.base)
@@ -1582,6 +1782,1568 @@ class CoreUnitTests(unittest.TestCase):
         finally:
             dlg.close()
             qapp.processEvents()
+
+    def test_recommend_cache_calibration_and_workers_scenarios(self):
+        """TASK-005 A：拉流并发/上传并发/临时缓存/限速口径校准（10路86M/100M、2路100M、1路、6路、4K高码率）。"""
+        def rec(**kw):
+            base = dict(down_mbs=12.5, up_mbs=12.5, cameras=10, gb_per_hour_per_cam=0.45,
+                        slice_min=30, disk_free_gb=200.0, retain_days=3,
+                        crash_tolerance_hours=24, upload_window_hours=24)
+            base.update(kw)
+            return camera_backup.recommend_cache_and_concurrency(**base)
+
+        # 用户真实场景：10 台摄像头 + 下行 10.7 MB/s + 上行 4.5 MB/s + 夜间 0.09 GB/h
+        r_user = rec(down_mbs=10.7, up_mbs=4.5, cameras=10, gb_per_hour_per_cam=0.09)
+        self.assertEqual(r_user["workers"], 3)
+        self.assertEqual(r_user["upload_workers"], 3)
+        self.assertGreaterEqual(r_user["tmp_max_gb"], 5)
+        self.assertEqual(r_user["tmp_max_gb"], 5)
+        self.assertEqual(r_user["upload_limit_mbs"], 3.4)
+        self.assertEqual(r_user["safe_minutes"], 10)
+        self.assertAlmostEqual(r_user["eff_up_mbs"], 3.4, places=2)
+        self.assertAlmostEqual(r_user["eff_down_mbs"], round(10.7 * 0.85, 2), places=2)
+        self.assertGreaterEqual(r_user["cache_max_gb"], 12)  # 夜间低码率保底覆盖 cams*0.18*4+4
+        self.assertIn("upload_workers", r_user["reasons"])
+        self.assertIn("白天峰值切片", r_user["reasons"]["tmp_max_gb"])
+
+        # 100M 对等 10 台
+        r_100 = rec(down_mbs=12.5, up_mbs=12.5, cameras=10, gb_per_hour_per_cam=0.45)
+        self.assertEqual(r_100["workers"], 4)
+        self.assertEqual(r_100["upload_workers"], 3)
+        self.assertGreaterEqual(r_100["tmp_max_gb"], 6)
+        self.assertEqual(r_100["tmp_max_gb"], 6)
+        self.assertEqual(r_100["upload_limit_mbs"], 9.4)
+        self.assertEqual(r_100["safe_minutes"], 10)
+
+        # 2 路摄像头 100M
+        r_2 = rec(cameras=2)
+        self.assertEqual(r_2["workers"], 2)
+        self.assertEqual(r_2["upload_workers"], 2)
+        self.assertEqual(r_2["tmp_max_gb"], 4)
+
+        # 1 路摄像头：单路且上行 <2.0 -> upload_workers=1
+        r_1 = rec(cameras=1, up_mbs=1.5)
+        self.assertEqual(r_1["workers"], 1)
+        self.assertEqual(r_1["upload_workers"], 1)
+        self.assertEqual(r_1["tmp_max_gb"], 4)
+        self.assertEqual(r_1["upload_limit_mbs"], 1.1)
+
+        # 6 路并发 -> tmp_max_gb=8（需足够下行才推荐 6 路）
+        r_6 = rec(down_mbs=25.0, up_mbs=15.0, cameras=6, gb_per_hour_per_cam=0.45)
+        self.assertEqual(r_6["workers"], 6)
+        self.assertEqual(r_6["tmp_max_gb"], 8)
+        self.assertEqual(r_6["upload_workers"], 3)
+
+        # 4K 高码率 4 路 -> tmp_max_gb=10
+        r_4k = rec(cameras=4, gb_per_hour_per_cam=1.0)
+        self.assertEqual(r_4k["workers"], 4)
+        self.assertEqual(r_4k["tmp_max_gb"], 10)
+
+        # recommend_speed 同步 2.8 MB/s 与上行 2.0 系数口径
+        sp = camera_backup.recommend_speed(10.7, 4.5, 10)
+        self.assertIn("每路约 2.8 MB/s", sp["basis"]["down"])
+        self.assertEqual(sp["workers"], 2)
+        self.assertEqual(camera_backup.recommend_speed(12.5, 6.0, 10)["workers"], 3)
+        self.assertEqual(camera_backup.recommend_speed(25.0, 15.0, 10)["workers"], 4)
+
+    def test_safe_minutes_default_10(self):
+        """TASK-005 D：默认录完等待安全期由 5 分钟统一改为 10 分钟。"""
+        self.assertEqual(camera_backup.DEFAULT_CONFIG["safe_minutes"], 10)
+        rec = camera_backup.recommend_cache_and_concurrency(
+            down_mbs=12.5, up_mbs=12.5, cameras=10, gb_per_hour_per_cam=0.45
+        )
+        self.assertEqual(rec["safe_minutes"], 10)
+        yk = _FakeYdkjClient()
+        mgr = camera_backup.CameraBackupManager(
+            data_dir=str(self.base / "bk_safe10"),
+            yk=yk,
+            transfer_engine=self.engine,
+            ffmpeg_getter=lambda: "fake_ffmpeg",
+        )
+        self.assertEqual(mgr.get_config()["safe_minutes"], 10)
+        now = 1700000000.0
+        ws, we = camera_backup.CameraBackupManager._scan_window(now, {"safe_minutes": 10, "retain_days": 3})
+        self.assertEqual(we, now - 600)
+        # 显式传入 5 仍兼容（历史测试语义保留）
+        _, we5 = camera_backup.CameraBackupManager._scan_window(now, {"safe_minutes": 5, "retain_days": 3})
+        self.assertEqual(we5, now - 300)
+
+    def test_speedtest_url_custom_persist_fallback_and_validation(self):
+        """TASK-005 F：speedtest_url 自定义持久化、留空回退默认、非法协议抛友好 ValueError。"""
+        default_url = camera_backup.DEFAULT_CONFIG["speedtest_url"]
+        data_dir = str(self.base / "bk_speed_url")
+        yk = _FakeYdkjClient()
+        mgr = camera_backup.CameraBackupManager(
+            data_dir=data_dir, yk=yk, transfer_engine=self.engine, ffmpeg_getter=lambda: "fake_ffmpeg"
+        )
+        cfg = mgr.set_config({"speedtest_url": "https://example.test/custom-test.bin"})
+        self.assertEqual(cfg["speedtest_url"], "https://example.test/custom-test.bin")
+        # 重新加载仍持久化
+        mgr2 = camera_backup.CameraBackupManager(
+            data_dir=data_dir, yk=yk, transfer_engine=self.engine, ffmpeg_getter=lambda: "fake_ffmpeg"
+        )
+        self.assertEqual(mgr2.get_config()["speedtest_url"], "https://example.test/custom-test.bin")
+        # 留空/纯空白回退默认
+        cfg2 = mgr2.set_config({"speedtest_url": "   "})
+        self.assertEqual(cfg2["speedtest_url"], default_url)
+        # http:// 合法
+        self.assertEqual(mgr2.set_config({"speedtest_url": "http://mirror.test/f.zip"})["speedtest_url"], "http://mirror.test/f.zip")
+        # 非法协议拦截且不改变当前配置
+        with self.assertRaises(ValueError) as cm:
+            mgr2.set_config({"speedtest_url": "ftp://mirror.test/f.zip"})
+        self.assertIn("http:// 或 https://", str(cm.exception))
+        self.assertEqual(mgr2.get_config()["speedtest_url"], "http://mirror.test/f.zip")
+
+    def test_backup_settings_dialog_tmp_cache_speedtest_url_and_geometry(self):
+        """TASK-005 B/C/F：详细设置可见可改拉流临时缓存与下载测速链接，保存不被静默覆盖；离屏几何无裁切。"""
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        import logging
+        import app
+        from PySide6.QtWidgets import QApplication
+
+        qapp = QApplication.instance() or QApplication([])
+        yk = _FakeYdkjClient()
+        mgr = camera_backup.CameraBackupManager(
+            data_dir=str(self.base / "bk_dlg"),
+            yk=yk,
+            transfer_engine=self.engine,
+            ffmpeg_getter=lambda: "fake_ffmpeg",
+        )
+        saved = []
+        dlg = app.BackupSettingsDialog(None, mgr, lambda: saved.append(True))
+        dlg.show()
+        qapp.processEvents()
+        try:
+            self.assertTrue(bool(dlg.windowFlags() & app.Qt.MSWindowsFixedSizeDialogHint))
+            self.assertLessEqual(dlg.minimumSizeHint().width(), dlg.width())
+            self.assertLessEqual(dlg.minimumSizeHint().height(), dlg.height())
+            self.assertLessEqual(dlg.layout().minimumSize().width(), dlg.width())
+            self.assertLessEqual(dlg.layout().minimumSize().height(), dlg.height())
+            for i in range(dlg.findChild(app.QTabWidget).count()):
+                dlg.findChild(app.QTabWidget).setCurrentIndex(i)
+                qapp.processEvents()
+                page = dlg.findChild(app.QTabWidget).widget(i)
+                self.assertLessEqual(page.minimumSizeHint().width(), page.width(), f"Tab{i} 宽度裁切")
+                self.assertLessEqual(page.minimumSizeHint().height(), page.height(), f"Tab{i} 高度裁切")
+
+            for attr in ("sp_retain", "sp_cache", "sp_tmp_max", "sp_free", "sp_keep",
+                         "sp_slice", "sp_workers", "sp_upload_workers", "sp_upload_limit",
+                         "sp_safe", "sp_scan", "ed_speedtest_url", "sp_upload_limit"):
+                self.assertTrue(hasattr(dlg, attr), f"详细设置缺少控件 {attr}")
+
+            # 手动设置 tmp_max_gb=9 与自定义测速链接，保存后必须真实落盘、绝不静默覆写
+            dlg.sp_tmp_max.setValue(9)
+            dlg.sp_workers.setValue(2)  # 旧静默公式会写成 max(4, min(12, 2*2+1)) = 5，不能覆盖为 9
+            dlg.ed_speedtest_url.setText("https://example.test/speed.bin")
+            with mock.patch.object(app, "set_autostart_enabled", return_value=(True, "")):
+                dlg._save()
+            qapp.processEvents()
+            cfg = mgr.get_config()
+            self.assertEqual(cfg["tmp_max_gb"], 9)
+            self.assertNotEqual(cfg["tmp_max_gb"], max(4, min(12, 2 * 2 + 1)))
+            self.assertEqual(cfg["speedtest_url"], "https://example.test/speed.bin")
+            self.assertTrue(saved)
+        finally:
+            try:
+                dlg.close()
+            except Exception:
+                pass
+            qapp.processEvents()
+            for h in list(logging.getLogger().handlers):
+                fn = getattr(h, "baseFilename", "")
+                if fn.startswith(str(self.base)):
+                    try:
+                        h.close()
+                    except Exception:
+                        pass
+                    logging.getLogger().removeHandler(h)
+
+    def test_smart_recommend_apply_sync_and_speedtest_source(self):
+        """TASK-005 B/F：SmartRecommend _apply 写入 upload_workers/tmp_max_gb/safe_minutes 并同步引擎；测速源可编辑/恢复默认。"""
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        import logging
+        import app
+        from PySide6.QtWidgets import QApplication
+
+        qapp = QApplication.instance() or QApplication([])
+        yk = _FakeYdkjClient()
+        yk.logged_in = lambda: False  # 避免测试期间自动后台探测
+        mgr = camera_backup.CameraBackupManager(
+            data_dir=str(self.base / "bk_apply"),
+            yk=yk,
+            transfer_engine=self.engine,
+            ffmpeg_getter=lambda: "fake_ffmpeg",
+        )
+        mgr.devices_seen = {"cloud": 10, "total": 10, "ts": time.time()}
+        applied = []
+        dlg = app.SmartRecommendDialog(None, mgr, lambda: applied.append(True))
+        dlg.show()
+        qapp.processEvents()
+        try:
+            dlg.cmb_unit.blockSignals(True)
+            dlg.cmb_unit.setCurrentIndex(1)
+            dlg.cmb_unit.blockSignals(False)
+            dlg._apply_unit_ranges_and_suffix(1)
+            dlg.sp_down.setValue(10.7)
+            dlg.sp_up.setValue(4.5)
+            qapp.processEvents()
+            rec = dlg._last_rec
+            self.assertIsNotNone(rec)
+            self.assertEqual(rec["workers"], 3)
+            self.assertEqual(rec["upload_workers"], 3)
+            self.assertEqual(rec["tmp_max_gb"], 5)
+            self.assertEqual(rec["upload_limit_mbs"], 3.4)
+            self.assertIn("上传并发：3 路", dlg.lbl_detail.text())
+            self.assertIn("录完 10 分钟抓", dlg.lbl_detail.text())
+
+            # 测速源按钮逻辑：自定义 -> 生效；留空 -> 回退默认；非法 -> 拦截提示
+            default_url = camera_backup.DEFAULT_CONFIG["speedtest_url"]
+            with mock.patch.object(app.QInputDialog, "getText", return_value=("https://example.test/s.bin", True)):
+                dlg._edit_speedtest_url()
+            self.assertEqual(mgr.get_config()["speedtest_url"], "https://example.test/s.bin")
+            with mock.patch.object(app.QInputDialog, "getText", return_value=("", True)):
+                dlg._edit_speedtest_url()
+            self.assertEqual(mgr.get_config()["speedtest_url"], default_url)
+            with mock.patch.object(app.QInputDialog, "getText", return_value=("ftp://bad.test/x", True)), \
+                 mock.patch.object(app.QMessageBox, "warning", return_value=None) as mwarn:
+                dlg._edit_speedtest_url()
+            self.assertTrue(mwarn.called)
+            self.assertEqual(mgr.get_config()["speedtest_url"], default_url)
+
+            # 一键应用：写入推荐 upload_workers 与 tmp_max_gb 并动态同步到 DirectTransferEngine
+            with mock.patch.object(app.QMessageBox, "information", return_value=None):
+                dlg._apply()
+            qapp.processEvents()
+            cfg = mgr.get_config()
+            self.assertEqual(cfg["upload_workers"], 3)
+            self.assertEqual(cfg["tmp_max_gb"], 5)
+            self.assertEqual(cfg["safe_minutes"], 10)
+            self.assertEqual(self.engine.max_workers, 3)
+            self.assertEqual(self.engine._max_workers, 3)
+            self.assertTrue(applied)
+        finally:
+            try:
+                dlg.close()
+            except Exception:
+                pass
+            qapp.processEvents()
+            for h in list(logging.getLogger().handlers):
+                fn = getattr(h, "baseFilename", "")
+                if fn.startswith(str(self.base)):
+                    try:
+                        h.close()
+                    except Exception:
+                        pass
+                    logging.getLogger().removeHandler(h)
+
+    def test_smart_recommend_per_camera_ui_and_active_speedtest_note(self):
+        """TASK-005 E/B：逐台码率进度/汇总横幅自动填充 Tab2 明细；后台活跃时测速附温和提示。"""
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        import app
+        from PySide6.QtWidgets import QApplication
+
+        qapp = QApplication.instance() or QApplication([])
+
+        class _Yk:
+            def logged_in(self):
+                return True
+
+        class _Board:
+            def __init__(self, active=False):
+                self.active = active
+
+            def has_active_tasks(self):
+                return self.active
+
+        class _Transfer:
+            def __init__(self, active=False):
+                self.board = _Board(active)
+
+            def release_scheduled_backups(self):
+                return 0
+
+        class _FakeMgr:
+            def __init__(self, base_dir):
+                self.devices_seen = {"cloud": 2, "total": 2}
+                self.tmp_dir = str(base_dir)
+                self.speed = {}
+                self.yk = _Yk()
+                self.active = {}
+                self.transfer = _Transfer(active=True)
+                self.cfg = {
+                    "retain_days": 3, "upload_schedule_enabled": False,
+                    "upload_start_hour": 0, "upload_end_hour": 8,
+                    "upload_workers": 2, "workers": 2, "tmp_max_gb": 5,
+                    "cache_max_gb": 10, "min_free_gb": 5,
+                    "speedtest_url": camera_backup.DEFAULT_CONFIG["speedtest_url"],
+                }
+
+            def get_config(self):
+                return dict(self.cfg)
+
+            def set_config(self, patch):
+                self.cfg.update(patch)
+                return dict(self.cfg)
+
+            def _bitrate_estimate(self):
+                return 0.5 * (1 << 30) / 3600.0, {}, "逐台实测"
+
+            def probe_cameras_and_bitrate(self, sample_live=True, progress_cb=None):
+                if progress_cb:
+                    progress_cb(1, 2, "客厅")
+                    progress_cb(2, 2, "门口")
+                return {
+                    "ok": True,
+                    "total_cameras": 2,
+                    "cloud_cameras": 2,
+                    "gb_per_hour": 0.75,
+                    "kbps": 213.0,
+                    "bitrate_source": "逐台实测（历史归档实测 + 爱家云回放实测）",
+                    "per_camera": [
+                        {"mac": "M1", "name": "客厅", "bps": 142000, "kbps": 142.0,
+                         "gb_per_hour": 0.5, "gb_per_day": 12.0, "source": "历史归档实测"},
+                        {"mac": "M2", "name": "门口", "bps": 284000, "kbps": 284.0,
+                         "gb_per_hour": 1.0, "gb_per_day": 24.0, "source": "爱家云回放实测(7秒样本)"},
+                    ],
+                    "probed_count": 2,
+                    "total_gb_per_hour": 1.5,
+                    "total_gb_per_day": 36.0,
+                }
+
+            def speedtest(self, do_upload=True):
+                return {"ok": True, "speed": {"down": 10.7, "up": 4.5}}
+
+        mgr = _FakeMgr(self.base)
+        dlg = app.SmartRecommendDialog(None, mgr, lambda: None)
+        dlg.show()
+        try:
+            deadline = time.time() + 2.0
+            while time.time() < deadline and "已实测" not in dlg.lbl_cam_probe.text():
+                qapp.processEvents()
+                time.sleep(0.02)
+            qapp.processEvents()
+            banner = dlg.lbl_cam_probe.text()
+            self.assertIn("已实测 2/2 台云存摄像头", banner)
+            self.assertIn("合计约 36.0 GB/天", banner)
+            self.assertIn("均 0.75 GB/h/台", banner)
+            self.assertIn("最高 门口 1.00 GB/h", banner)
+            self.assertEqual(dlg.tbl_est.rowCount(), 2)
+            self.assertIn("0.50 GB/h", dlg.tbl_est.item(0, 3).text())
+            self.assertIn("KB/s", dlg.tbl_est.item(0, 3).text())
+            self.assertIn("12.00 GB", dlg.tbl_est.item(0, 4).text())
+            self.assertEqual(dlg.tbl_est.item(0, 6).text(), "历史归档实测")
+            self.assertIn("1.00 GB/h", dlg.tbl_est.item(1, 3).text())
+            # 进度文案
+            dlg._on_probe_progress(3, 10, "门口")
+            self.assertIn("正在逐台实测摄像头真实码率 (3/10)", dlg.lbl_cam_probe.text())
+            # 活跃任务测速提示
+            dlg._run_speedtest_inline()
+            deadline = time.time() + 2.0
+            while time.time() < deadline and "已更新最新实测" not in dlg.lbl_speed_note.text():
+                qapp.processEvents()
+                time.sleep(0.02)
+            qapp.processEvents()
+            self.assertIn("已更新最新实测", dlg.lbl_speed_note.text())
+            self.assertIn("测速期间后台有活跃任务", dlg.lbl_speed_note.text())
+        finally:
+            dlg.close()
+            qapp.processEvents()
+
+
+    def test_task007_download_name_sanitization_and_path_boundary(self):
+        """TASK-007 H(P0-1)：下载文件名净化与路径穿越防护。"""
+        from direct_transfer import _safe_download_name, _safe_join_under
+
+        self.assertEqual(_safe_download_name("../../evil.txt"), "evil.txt")
+        self.assertEqual(_safe_download_name("C:\\evil.txt"), "evil.txt")
+        self.assertEqual(_safe_download_name("dir/sub\\a.mp4"), "a.mp4")
+        self.assertEqual(_safe_download_name("CON"), "_CON")
+        self.assertEqual(_safe_download_name("NUL.txt"), "_NUL.txt")
+        for bad in ("", ".", "..", "...", "dir/.."):
+            with self.assertRaises(ValueError):
+                _safe_download_name(bad)
+
+        base_dir = self.base / "safe_dl"
+        safe_path = _safe_join_under(str(base_dir), "..\\..\\evil.txt")
+        self.assertEqual(os.path.dirname(os.path.abspath(safe_path)), os.path.abspath(str(base_dir)))
+        self.assertEqual(os.path.basename(safe_path), "evil.txt")
+
+        self.transport.download_blobs["https://mock.yun139.test/dl/fid_traversal"] = b"hello"
+        final = self.engine.download_file_sync(
+            "fid_traversal", "..\\..\\evil.txt", str(base_dir), size=5
+        )
+        self.assertEqual(os.path.basename(final), "evil.txt")
+        self.assertEqual(Path(final).read_bytes(), b"hello")
+        self.assertFalse((self.base / "evil.txt").exists())
+
+        resolver = self.engine.get_resolver(self.client)
+        for i in range(resolver.DIR_CACHE_MAX + 20):
+            resolver._put_dir_cache_locked(f"dir_{i}", [])
+        self.assertLessEqual(len(resolver._dir_cache), resolver.DIR_CACHE_MAX)
+        for i in range(resolver.PATH_ID_MAX + 50):
+            resolver._put_path_id_locked(f"/p_{i}", f"id_{i}")
+        self.assertLessEqual(len(resolver._path_id), resolver.PATH_ID_MAX)
+        self.assertIn("/", resolver._path_id)
+
+    def test_task007_cloud_fs_orphan_keep_trim_and_shutdown_pools(self):
+        """TASK-007 H(P0-2/P1-10)：cloud_fs 孤儿镜像不删除、缓存有界、shutdown 关闭双池。"""
+        cf = _load_cloud_fs_with_stubs()
+        temp_dir = self.base / "mount_temp_task007"
+        temp_dir.mkdir(parents=True)
+
+        class _Client:
+            account = "13800138000"
+
+            def list_dir(self, *_a, **_kw):
+                return []
+
+        ops = cf.Cloud139Operations(_Client(), "test", str(temp_dir))
+        try:
+            fp = temp_dir / "1700000000000_test.bin"
+            fp.write_bytes(b"X" * 4096)
+            now = time.time()
+            ent = cf.Entry("fid1", "test.bin", False, 4096, now, now)
+            with ops._cache_lock:
+                ops._dirs["\\"] = {"items": {"test.bin": ent}, "ts": now, "at": now}
+
+            adopted = ops._adopt_orphan_temps(limit=10, min_age=0)
+            self.assertTrue(fp.exists())
+            self.assertIn("\\test.bin", adopted)
+            task = ops.journal.task("\\test.bin")
+            self.assertIsNotNone(task)
+            self.assertTrue(task.get("hold"))
+
+            up = temp_dir / "1700000000001_old.uploading"
+            up.write_bytes(b"Y" * 128)
+            old_ts = time.time() - 1000
+            os.utime(up, (old_ts, old_ts))
+            ops._adopt_orphan_temps(limit=10, min_age=0)
+            self.assertTrue(up.exists())
+            up_task = ops.journal.task("\\old.uploading")
+            self.assertIsNotNone(up_task)
+            self.assertTrue(up_task.get("hold"))
+
+            with ops._cache_lock:
+                for i in range(cf.ENTRIES_MAX + 5):
+                    e = cf.Entry(f"id{i}", f"p{i}", False, 1)
+                    e.last_access = float(i)
+                    ops._entries[f"\\p{i}"] = e
+                keep = cf.Entry("id_keep", "keep", False, 1)
+                keep.last_access = -1.0
+                ops._entries["\\keep"] = keep
+                ops._opens[999] = SimpleNamespace(path="\\keep")
+                neg_now = time.time()
+                ops._neg = {
+                    f"\\n{i}": neg_now - 50 + (i % 50)
+                    for i in range(cf.NEG_MAX + 5)
+                }
+            ops._trim_caches(now=neg_now)
+            self.assertLessEqual(len(ops._entries), cf.ENTRIES_MAX)
+            self.assertIn("\\keep", ops._entries)
+            self.assertLessEqual(len(ops._neg), cf.NEG_MAX)
+
+            # clear_account_cache 必须拒绝非 token_store.APP_DIR 下的 mount_temp_* 目录
+            bad = self.base / "not_a_mount_cache"
+            bad.mkdir()
+            with self.assertRaises(ValueError):
+                cf.clear_account_cache(str(bad))
+            with self.assertRaises(ValueError):
+                cf.clear_account_cache(str(Path(token_store.APP_DIR) / "other"))
+            valid = Path(token_store.APP_DIR) / "mount_temp_ok"
+            valid.mkdir(parents=True, exist_ok=True)
+            (valid / "junk.bin").write_bytes(b"123")
+            (valid / "upload_queue.json").write_text('{"tasks": []}', encoding="utf-8")
+            removed, freed = cf.clear_account_cache(str(valid))
+            self.assertEqual(removed, 1)
+            self.assertEqual(freed, 3)
+            self.assertTrue((valid / "upload_queue.json").exists())
+
+            ops.shutdown(wait=False)
+            self.assertTrue(ops._upload_pool._shutdown)
+            self.assertTrue(ops._net_pool._shutdown)
+        finally:
+            try:
+                ops.shutdown(wait=False)
+            except Exception:
+                pass
+
+    def test_task007_log_sanitization_phone_mask_and_ffmpeg_stderr(self):
+        """TASK-007 H(P1-1/P1-2)：URL query/手机号脱敏、_mask_val 短值掩码、ffmpeg stderr 脱敏。"""
+        raw = "err https://cdn.test/live.m3u8?session=abc&sign=xyz phone=13712345678"
+        clean = yun139_client.sanitize_log_text(raw)
+        self.assertNotIn("session=abc", clean)
+        self.assertNotIn("sign=xyz", clean)
+        self.assertNotIn("13712345678", clean)
+        self.assertIn("137****5678", clean)
+        self.assertIn("https://cdn.test/live.m3u8?...", clean)
+        self.assertTrue(hasattr(camera_backup, "sanitize_log_text"))
+        self.assertTrue(hasattr(ydkj_core, "sanitize_log_text"))
+        self.assertEqual(ydkj_core._mask_val("123456"), "1***")
+        self.assertEqual(ydkj_core._mask_val(""), "")
+
+        class _Lines:
+            def __init__(self, lines=None, delay=0.0):
+                self.lines = list(lines or [])
+                self.delay = delay
+                self.lock = threading.Lock()
+
+            def readline(self):
+                if self.delay:
+                    time.sleep(self.delay)
+                with self.lock:
+                    return self.lines.pop(0) if self.lines else b""
+
+        class _FakeProc:
+            def __init__(self):
+                self.stdout = _Lines([], delay=0.1)
+                self.stderr = _Lines([b"https://cdn.test/live.m3u8?session=abc&sign=xyz\n"])
+                self.returncode = None
+
+            def poll(self):
+                return self.returncode
+
+            def wait(self, timeout=None):
+                if self.returncode is None:
+                    self.returncode = 0
+                return self.returncode
+
+            def kill(self):
+                self.returncode = -9
+
+        logs = []
+        mgr = camera_backup.CameraBackupManager(
+            data_dir=str(self.base / "bk_sanitize"),
+            yk=_FakeYdkjClient(),
+            transfer_engine=self.engine,
+            ffmpeg_getter=lambda: "ffmpeg",
+            log_cb=logs.append,
+        )
+        with mock.patch.object(camera_backup.subprocess, "Popen", return_value=_FakeProc()):
+            with self.assertRaises(RuntimeError):
+                mgr._download({"mac": "AABBCCDDEEFF", "start": 1000, "end": 1001}, idx=0)
+        err_lines = [m for m in logs if "ffmpeg stderr" in m]
+        self.assertTrue(err_lines)
+        joined = "\n".join(err_lines)
+        self.assertNotIn("session=abc", joined)
+        self.assertNotIn("sign=xyz", joined)
+        self.assertIn("?...", joined)
+
+    def test_task007_camera_stop_terminates_all_active_procs(self):
+        """TASK-007 H(P1-3)：CameraBackupManager.stop 统一 terminate/kill 全部 _active_procs。"""
+        class _Proc:
+            def __init__(self):
+                self.terminated = False
+                self.killed = False
+                self.rc = None
+
+            def poll(self):
+                return self.rc
+
+            def terminate(self):
+                self.terminated = True
+                self.rc = 0
+
+            def kill(self):
+                self.killed = True
+                self.rc = -9
+
+        mgr = camera_backup.CameraBackupManager(
+            data_dir=str(self.base / "bk_stop_procs"),
+            yk=_FakeYdkjClient(),
+            transfer_engine=self.engine,
+            ffmpeg_getter=lambda: "ffmpeg",
+            log_cb=lambda _m: None,
+        )
+        p1, p2 = _Proc(), _Proc()
+        mgr._register_proc(p1)
+        mgr._register_proc(p2)
+        mgr.stop()
+        self.assertTrue(p1.terminated)
+        self.assertTrue(p2.terminated)
+        self.assertFalse(mgr._active_procs)
+
+    def test_task007_state_save_failure_preserves_pending_cache(self):
+        """TASK-007 H(P1-4/P1-6)：状态落盘失败保留脏标记；回写账本失败保留本地缓存与续传账本。"""
+        data_dir = self.base / "bk_state_fail"
+        mgr = camera_backup.CameraBackupManager(
+            data_dir=str(data_dir),
+            yk=_FakeYdkjClient(),
+            transfer_engine=self.engine,
+            ffmpeg_getter=lambda: "ffmpeg",
+            log_cb=lambda _m: None,
+        )
+        mgr.state_file = os.path.join(str(data_dir), "missing_dir", "archive_state.json")
+        mgr._state_dirty = True
+        with self.assertRaises(OSError):
+            mgr._save_state(force=True)
+        self.assertTrue(mgr._state_dirty)
+
+        staged = Path(self.engine.staging_dir) / "cam__客厅__2026-12-15__1000-1030__M1_1000_2800.mp4"
+        staged.parent.mkdir(parents=True, exist_ok=True)
+        staged.write_bytes(b"Z" * 1024)
+        meta = {
+            "mac": "M1", "name": "客厅", "dur": 1800, "partial": False,
+            "job_key": "M1|1000|2800", "start": 1000, "end": 2800,
+        }
+        with self.assertRaises(OSError):
+            self.engine.upload_file_sync(
+                str(staged), "/摄像头回放/客厅/2026-12-15", cloud_name="callback_fail.mp4",
+                scope="backup", overwrite_mode="skip_if_larger",
+                delete_local_on_success=True, backup_meta=meta,
+            )
+        self.assertTrue(staged.exists())
+        pending = self.engine.journal.pending_tasks(scope="backup")
+        self.assertTrue(any(t.get("cloud_name") == "callback_fail.mp4" for t in pending))
+
+    def test_task007_resume_token_expired_and_complete_verify(self):
+        """TASK-007 H(P1-6)：续传 TokenExpired 原样抛出；complete_upload 异常但云端完整时按成功处理。"""
+        def _seed_resume(path: Path, cloud_name: str, file_id: str, upload_id: str):
+            size = path.stat().st_size
+            sha = hashlib.sha256(path.read_bytes()).hexdigest().upper()
+            jkey = self.engine.journal.make_key(self.client.account, "/" + cloud_name, str(path))
+            self.engine.journal.register_intent(
+                key=jkey, account=self.client.account, local_path=str(path),
+                cloud_dir="/", cloud_name=cloud_name, size=size, parent_id="/",
+                scope="backup", overwrite_mode="auto_rename", delete_local_on_success=False,
+            )
+            self.engine.journal.mark_started(
+                key=jkey, account=self.client.account, parent_id="/", sha256=sha,
+                file_id=file_id, upload_id=upload_id, part_size=64 * 1024,
+            )
+            self.engine.journal.mark_part_done(jkey, 1)
+            return jkey, size
+
+        f1 = self.base / "resume_token.mp4"
+        f1.write_bytes(b"T" * 1024)
+        jkey1, _size1 = _seed_resume(f1, "resume_token.mp4", "file_token", "up_token")
+        with mock.patch.object(
+            self.client, "complete_upload",
+            side_effect=yun139_client.TokenExpiredError("401", "登录态已失效", 401),
+        ) as comp1, mock.patch.object(
+            self.client, "create_upload_task", side_effect=AssertionError("TokenExpired 不应重建上传")
+        ) as create1:
+            with self.assertRaises(yun139_client.TokenExpiredError):
+                self.engine.upload_file_sync(
+                    str(f1), "/", cloud_name="resume_token.mp4", scope="backup",
+                    overwrite_mode="auto_rename", delete_local_on_success=False,
+                )
+        self.assertTrue(comp1.called)
+        self.assertFalse(create1.called)
+        self.assertIn(jkey1, self.engine.journal.tasks)
+
+        f2 = self.base / "resume_verify.mp4"
+        f2.write_bytes(b"V" * 1024)
+        jkey2, size2 = _seed_resume(f2, "resume_verify.mp4", "file_verify", "up_verify")
+        item = {
+            "fileId": "file_verify", "name": "resume_verify.mp4", "type": "file",
+            "size": size2, "parentFileId": "/",
+        }
+        self.client.folders["/"] = [item]
+        self.client.files_by_id["file_verify"] = item
+        with mock.patch.object(
+            self.client, "complete_upload", side_effect=RuntimeError("网络中断")
+        ) as comp2, mock.patch.object(
+            self.client, "create_upload_task", side_effect=AssertionError("已存在云端完整文件不应重建上传")
+        ) as create2:
+            res = self.engine.upload_file_sync(
+                str(f2), "/", cloud_name="resume_verify.mp4", scope="backup",
+                overwrite_mode="auto_rename", delete_local_on_success=False,
+            )
+        self.assertTrue(comp2.called)
+        self.assertFalse(create2.called)
+        self.assertEqual(res["file_id"], "file_verify")
+        self.assertNotIn(jkey2, self.engine.journal.tasks)
+
+    def test_task007_yun139_thread_local_sessions_and_download_range_closes(self):
+        """TASK-007 H(P1-7)：Yun139Client 线程独立 Session；download_range 503 重试关闭前响应。"""
+        exp = int((time.time() + 86400) * 1000)
+        auth = yun139_client.build_authorization("13800138000", f"A|B|C|{exp}|D")
+        cli = yun139_client.Yun139Client(auth)
+        main_sess = cli._session
+        results = []
+
+        def _worker():
+            s1 = cli._session
+            s2 = cli._session
+            results.append((s1 is s2, id(s1), s1))
+
+        threads = [threading.Thread(target=_worker) for _ in range(2)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join(timeout=2)
+        self.assertEqual(len(results), 2)
+        self.assertTrue(all(same for same, _sid, _s in results))
+        ids = {id(main_sess), results[0][1], results[1][1]}
+        self.assertEqual(len(ids), 3)
+
+        class _Resp:
+            def __init__(self, code, content=b""):
+                self.status_code = code
+                self.content = content
+                self.closed = False
+
+            def close(self):
+                self.closed = True
+
+        class _FakeSess:
+            def __init__(self, resps):
+                self.resps = list(resps)
+                self.calls = []
+
+            def get(self, url, headers=None, timeout=None, stream=True):
+                self.calls.append(dict(headers or {}))
+                return self.resps.pop(0)
+
+        r1 = _Resp(503)
+        r2 = _Resp(206, b"ok")
+        fake_sess = _FakeSess([r1, r2])
+        cli._session = fake_sess
+        with mock.patch("yun139_client.time.sleep", return_value=None):
+            out = cli.download_range("https://cdn.test/file", 0, 2)
+        self.assertEqual(out, b"ok")
+        self.assertTrue(r1.closed)
+        self.assertTrue(r2.closed)
+        self.assertEqual(len(fake_sess.calls), 2)
+
+    def test_task007_web_login_browser_early_exit_fails_fast(self):
+        """TASK-007 H(P1-8)：浏览器窗口提前关闭时网页导入立即返回，不空等整个超时。"""
+        import web_login
+
+        class _FakeProc:
+            def __init__(self):
+                self._polls = iter([None, 1])
+                self.terminated = False
+                self.killed = False
+
+            def poll(self):
+                return next(self._polls, 1)
+
+            def terminate(self):
+                self.terminated = True
+
+            def wait(self, timeout=None):
+                return 0
+
+            def kill(self):
+                self.killed = True
+
+        class _FakeWS:
+            def __init__(self, url, timeout=20):
+                self.url = url
+                self.closed = False
+
+            def call(self, method, params=None, timeout=20):
+                return {"result": {"result": {"value": "{}"}}}
+
+            def close(self):
+                self.closed = True
+
+        proc = _FakeProc()
+        ws_holder = []
+
+        def _make_ws(url, timeout=20):
+            ws = _FakeWS(url, timeout)
+            ws_holder.append(ws)
+            return ws
+
+        with mock.patch.object(web_login, "find_browser", return_value=r"C:\fake\chrome.exe"), \
+             mock.patch.object(web_login.subprocess, "Popen", return_value=proc), \
+             mock.patch.object(
+                 web_login, "_http_json",
+                 return_value=[{
+                     "type": "page",
+                     "url": "https://video.komect.com/ydkj/",
+                     "webSocketDebuggerUrl": "ws://127.0.0.1:1234/devtools/page/1",
+                 }],
+             ), \
+             mock.patch.object(web_login, "MiniWS", side_effect=_make_ws):
+            t0 = time.time()
+            res = web_login.import_tokens(timeout=30, on_log=lambda _m: None)
+            elapsed = time.time() - t0
+        self.assertLess(elapsed, 2.0)
+        self.assertIn("已关闭", res.get("error", ""))
+        self.assertTrue(proc.terminated)
+        self.assertTrue(ws_holder and ws_holder[0].closed)
+        tmp_root = Path(token_store.APP_DIR) / "weblogin_tmp"
+        if tmp_root.exists():
+            self.assertEqual(os.listdir(tmp_root), [])
+
+
+    def test_task008_dingtalk_signature_send_redaction_limits_quiet_and_merge(self):
+        """TASK-008 E1：钉钉加签/关键词/限流/免打扰/失败合并/冷却/历史脱敏与重发/日报。"""
+        import base64 as _b64
+        import hashlib as _hashlib
+        import hmac as _hmac
+        from collections import namedtuple
+        from urllib.parse import parse_qs, urlparse
+        import dingtalk_notifier as dn
+
+        secret = "SECtest_secret_value"
+        token = "ACCESS_TOKEN_SENSITIVE_123"
+        hook = f"https://oapi.dingtalk.com/robot/send?access_token={token}"
+        ts = 1700000000000
+        signed = dn.sign_webhook_url(hook, secret, ts)
+        qs = parse_qs(urlparse(signed).query)
+        self.assertEqual(qs["access_token"][0], token)
+        self.assertEqual(qs["timestamp"][0], str(ts))
+        expected_sign = _b64.b64encode(
+            _hmac.new(secret.encode("utf-8"), f"{ts}\n{secret}".encode("utf-8"), _hashlib.sha256).digest()
+        ).decode("utf-8")
+        self.assertEqual(qs["sign"][0], expected_sign)
+        self.assertEqual(dn.DingTalkNotifier.sign_webhook_url(hook, secret, ts), signed)
+
+        def make_env(name, clock_box, on_fail=None):
+            calls = []
+            sessions = []
+            logs = []
+
+            def factory():
+                sess = SimpleNamespace(closed=False, last_resp=None)
+
+                def post(url, json=None, timeout=None):
+                    calls.append((url, dict(json or {}), timeout))
+                    resp = SimpleNamespace(status_code=200, content=b"{}", closed=False)
+                    resp.json = lambda: {"errcode": 0, "errmsg": "ok"}
+                    resp.close = lambda: setattr(resp, "closed", True)
+                    sess.last_resp = resp
+                    return resp
+
+                sess.post = post
+
+                def close():
+                    sess.closed = True
+
+                sess.close = close
+                sessions.append(sess)
+                return sess
+
+            n = dn.DingTalkNotifier(
+                data_dir=str(self.base / name),
+                report_provider=lambda d: {
+                    "date": d,
+                    "kpi": {"expected": 48, "ok": 1, "recovered": 0, "pending": 0, "total_fail": 0,
+                            "pull_fail": 0, "up_fail": 0, "total_bytes": 1024, "cameras_count": 1},
+                    "per_camera": [{"mac": "M1", "name": "客厅", "expected": 48, "ok": 1, "rate_pct": 2.1}],
+                    "records": [],
+                },
+                sys_status_provider=lambda: {"disk_free_gb": 100.0, "cache_used_gb": 0.2, "cache_max_gb": 10},
+                log_cb=logs.append,
+                on_failure_notified=on_fail,
+                auto_start=False,
+                session_factory=factory,
+                clock=lambda: clock_box[0],
+            )
+            return n, calls, sessions, logs
+
+        midday = time.mktime((2026, 12, 18, 12, 0, 0, 0, 0, -1))
+        clock = [midday]
+        n, calls, sessions, logs = make_env("dt_main", clock)
+        cfg = n.update_config({
+            "enabled": True, "webhook_url": hook, "secret": secret, "keyword": "监控备份",
+            "at_mobiles": "13800138000,13900139000", "fail_threshold": 2,
+            "fail_merge_minutes": 5, "quiet_enabled": True, "quiet_start_hour": 23,
+            "quiet_end_hour": 7, "ok_cold_done_enabled": True,
+        })
+        # 配置持久化 + 非法 URL 校验
+        self.assertTrue(os.path.isfile(n.config_file))
+        self.assertEqual(dn.DingTalkNotifier(str(self.base / "dt_main"), auto_start=False).get_config()["webhook_url"], hook)
+        with self.assertRaises(ValueError):
+            n.save_config({**cfg, "webhook_url": ""})
+        with self.assertRaises(ValueError):
+            n.save_config({**cfg, "webhook_url": "ftp://bad.example/hook"})
+
+        # 关键词自动补齐 + 加签 + session/resp 关闭 + 历史脱敏
+        self.assertTrue(n.notify_success("cold_done", title="冷备完成", message="ok"))
+        self.assertEqual(len(calls), 1)
+        sent_url, payload, timeout = calls[0]
+        self.assertIn("timestamp=", sent_url)
+        self.assertIn("sign=", sent_url)
+        self.assertIn(token, sent_url)  # 真实发送 URL 必须带 access_token
+        self.assertEqual(timeout, (6, 15))
+        self.assertTrue(payload["markdown"]["title"].startswith("[监控备份]"))
+        self.assertTrue(sessions[-1].closed)
+        self.assertTrue(sessions[-1].last_resp.closed)
+        hist = n.list_history(limit=10)
+        self.assertEqual(len(hist), 1)
+        rec = hist[0]
+        for k in ("id", "ts", "category", "title", "markdown", "ok", "errcode", "errmsg",
+                  "at_mobiles_masked", "at_all"):
+            self.assertIn(k, rec)
+        self.assertEqual(rec["category"], "ok_ev")
+        self.assertTrue(rec["ok"])
+        self.assertEqual(rec["errcode"], 0)
+        self.assertEqual(rec["at_mobiles_masked"], "138****8000,139****9000")
+        raw_hist = Path(n.history_file).read_text(encoding="utf-8")
+        self.assertNotIn(token, raw_hist)
+        self.assertNotIn(secret, raw_hist)
+        self.assertNotIn("13800138000", raw_hist)
+
+        # 手机号/签名 URL 脱敏 + 紧急告警冷却
+        self.assertTrue(n.notify_urgent(
+            "auth", title="登录过期",
+            message=f"登录失效 {hook} phone=13800138000 secret={secret}",
+            details="https://cdn.test/x?sign=abc&token=ZZZ",
+        ))
+        self.assertEqual(len(calls), 2)
+        last_hist = n.list_history(limit=1)[0]
+        self.assertEqual(last_hist["category"], "urgent")
+        combined_hist = json.dumps(last_hist, ensure_ascii=False)
+        for forbidden in (token, secret, "13800138000", "sign=abc", "token=ZZZ"):
+            self.assertNotIn(forbidden, combined_hist)
+        self.assertIn("138****8000", combined_hist)
+        self.assertFalse(n.notify_urgent("auth", message="duplicate within 30m"))
+        self.assertEqual(len(calls), 2)
+
+        # 历史重发
+        old_id = rec["id"]
+        self.assertTrue(n.resend(old_id))
+        self.assertEqual(len(calls), 3)
+        self.assertGreaterEqual(len(n.list_history(limit=10)), 3)
+
+        # 日报模板与手动发送/同日防重
+        self.assertTrue(n.send_daily("2026-12-18", manual=True))
+        self.assertEqual(len(calls), 4)
+        daily_payload = calls[-1][1]["markdown"]
+        self.assertIn("监控备份日报 2026-12-18", daily_payload["text"])
+        self.assertIn("客厅", daily_payload["text"])
+        self.assertEqual(n.get_config()["last_daily_sent_day"], "2026-12-18")
+        n.update_config({"daily_hour": 12, "daily_minute": 0})
+        self.assertFalse(n.check_daily(now=midday))
+        self.assertEqual(len(calls), 4)
+
+        # 限流：18 条/分钟上限
+        clock2 = [midday]
+        n2, calls2, sessions2, logs2 = make_env("dt_rate", clock2)
+        n2.update_config({"enabled": True, "webhook_url": hook, "secret": secret, "keyword": "监控备份"})
+        oks = [n2.notify_success("cold_done", title=f"事件{i}", message="x") for i in range(25)]
+        self.assertEqual(sum(1 for x in oks if x), 18)
+        self.assertEqual(len(calls2), 18)
+        self.assertFalse(oks[-1])
+        self.assertTrue(any(r.get("errcode") == "RATE_LIMITED" for r in n2.list_history(limit=50)))
+        self.assertTrue(any("限流" in m for m in logs2))
+
+        # 夜间免打扰：普通成功事件被抑制，紧急告警穿透
+        night_ts = time.mktime((2026, 12, 18, 23, 30, 0, 0, 0, -1))
+        clock3 = [night_ts]
+        n3, calls3, sessions3, logs3 = make_env("dt_quiet", clock3)
+        n3.update_config({
+            "enabled": True, "webhook_url": hook, "secret": secret,
+            "quiet_enabled": True, "quiet_start_hour": 23, "quiet_end_hour": 7,
+            "at_mobiles": "13800138000",
+        })
+        self.assertFalse(n3.notify_success("cold_done", title="夜间冷备", message="done"))
+        self.assertEqual(len(calls3), 0)
+        self.assertTrue(n3.notify_urgent("auth", message="紧急登录过期"))
+        self.assertEqual(len(calls3), 1)
+        self.assertTrue(any(r.get("errcode") == "QUIET_SKIPPED" for r in n3.list_history(limit=10)))
+
+        # 失败合并阈值 + 合并窗口
+        clock4 = [midday]
+        evs = []
+        n4, calls4, sessions4, logs4 = make_env("dt_fail", clock4, on_fail=lambda es: evs.extend(es))
+        n4.update_config({
+            "enabled": True, "webhook_url": hook, "secret": secret,
+            "keyword": "监控备份", "fail_threshold": 2, "fail_merge_minutes": 5,
+        })
+        self.assertTrue(n4.notify_failure("pull_fail", "客厅", "12:00 → 12:30", "timeout", mac="M1", start=100, end=200, day="2026-12-18"))
+        self.assertEqual(len(calls4), 0)
+        self.assertTrue(n4.notify_failure("up_fail", "大门", "12:30 → 13:00", "network", "/x/a.mp4", mac="M2", start=300, end=600, day="2026-12-18"))
+        self.assertEqual(len(calls4), 1)
+        self.assertEqual(len(evs), 2)
+        fail_md = calls4[0][1]["markdown"]["text"]
+        self.assertIn("监控备份失败汇总", fail_md)
+        self.assertIn("timeout", fail_md)
+        self.assertIn("network", fail_md)
+        self.assertEqual(n4.list_history(limit=1)[0]["category"], "fail_alert")
+        self.assertNotIn(token, Path(n4.history_file).read_text(encoding="utf-8"))
+        self.assertNotIn(secret, Path(n4.history_file).read_text(encoding="utf-8"))
+
+        clock5 = [midday]
+        n5, calls5, _s5, _l5 = make_env("dt_fail_window", clock5)
+        n5.update_config({
+            "enabled": True, "webhook_url": hook, "secret": secret,
+            "keyword": "监控备份", "fail_threshold": 20, "fail_merge_minutes": 1,
+        })
+        self.assertTrue(n5.notify_failure("pull_fail", "客厅", "12:00 → 12:30", "timeout"))
+        self.assertEqual(len(calls5), 0)
+        clock5[0] = midday + 61
+        self.assertTrue(n5.flush_failures(force=False))
+        self.assertEqual(len(calls5), 1)
+
+        # 后台调度线程可优雅停止
+        n6 = dn.DingTalkNotifier(str(self.base / "dt_thread"), auto_start=True, session_factory=lambda: sessions2[-1] if sessions2 else None)
+        t0 = time.time()
+        n6.stop()
+        self.assertLess(time.time() - t0, 2.0)
+
+    def test_task008_failed_uploads_move_preserve_and_crash_recovery(self):
+        """TASK-008 E2：失败切片移入 failed_uploads、账本断点保留、重启认领落云清理、双目录缓存统计。"""
+        logs = []
+        yk = _FakeYdkjClient()
+        mgr = camera_backup.CameraBackupManager(
+            data_dir=str(self.base / "bk_t8_failed"),
+            yk=yk,
+            transfer_engine=self.engine,
+            ffmpeg_getter=lambda: "fake_ffmpeg",
+            log_cb=logs.append,
+        )
+        a = int(time.mktime(time.strptime("2026-12-18 12:30:00", "%Y-%m-%d %H:%M:%S")))
+        b = a + 1800
+        mac = "AABBCCDDEEFF"
+        staged = Path(self.engine.staging_dir) / f"cam__大门高柱__2026-12-18__1230-1300__{mac}_{a}_{b}.mp4"
+        staged.write_bytes(os.urandom(128 * 1024))  # 2 片（64KB/片）
+        self.assertTrue(Path(self.engine.failed_dir).is_dir())
+
+        # 模拟第 1 片成功、第 2 片持续失败 -> 自动退避并移入 failed_uploads
+        self.transport.fail_on_url_substr = "/2"
+        self.engine.RETRY_BASE_SEC = 60.0
+        meta = {
+            "job_key": f"{mac}|{a}|{b}", "mac": mac, "start": a, "end": b,
+            "name": "大门高柱", "dur": 1800, "partial": False,
+        }
+        with mock.patch("direct_transfer.time.sleep", return_value=None):
+            self.engine.enqueue_staged_backup(
+                staged_path=str(staged),
+                cloud_dir_path="/摄像头回放/大门高柱/2026-12-18",
+                cloud_name="1230-1300.mp4",
+                account=self.client.account,
+                backup_meta=meta,
+            )
+            deadline = time.time() + 5.0
+            failed_file = None
+            while time.time() < deadline:
+                files = [f for f in os.listdir(self.engine.failed_dir) if f.endswith(".mp4")]
+                log_ok = any(r.get("status") == "up_fail" and r.get("local_path") for r in mgr.log_tail(limit=20))
+                if files and not staged.exists() and log_ok:
+                    failed_file = Path(self.engine.failed_dir) / files[0]
+                    break
+                time.sleep(0.05)
+        self.assertIsNotNone(failed_file, "失败 MP4 必须自动移入 failed_uploads")
+        self.assertFalse(staged.exists())
+        fname = failed_file.name
+        self.assertTrue(fname.endswith(".mp4"))
+        self.assertIn("2026-12-18", fname)
+        self.assertIn("大门高柱", fname)
+        self.assertIn("1230-1300", fname)
+        self.assertIn(mac, fname)
+        self.assertIn(f"_{a}_{b}", fname)
+
+        # 账本 local_path 更新但断点 file_id/upload_id/parts_done/sha256 保留
+        pending = self.engine.journal.pending_tasks(scope="backup")
+        self.assertEqual(len(pending), 1)
+        jt = pending[0]
+        self.assertEqual(os.path.abspath(jt["local_path"]), os.path.abspath(str(failed_file)))
+        self.assertEqual(jt["parts_done"], [1])
+        self.assertTrue(jt["file_id"])
+        self.assertTrue(jt["upload_id"])
+        self.assertTrue(jt["sha256"])
+        # board 任务 local_path 同步更新
+        rows = [r for r in self.board.snapshot(scope="backup") if r.get("direction") == "上传"]
+        self.assertTrue(any(os.path.abspath(r.get("local_path") or "") == os.path.abspath(str(failed_file)) for r in rows))
+        # 失败回调写入 up_fail 分类日志
+        self.assertTrue(any(r.get("status") == "up_fail" and r.get("local_path") for r in mgr.log_tail(limit=20)))
+
+        # pending_cache_bytes 同时统计 pending_uploads 与 failed_uploads
+        pending_extra = Path(self.engine.staging_dir) / "extra_pending.bin"
+        pending_extra.write_bytes(b"P" * 1024)
+        self.assertEqual(
+            mgr.pending_cache_bytes(),
+            failed_file.stat().st_size + 1024,
+        )
+        cinfo = self.engine.cache_summary()
+        self.assertEqual(cinfo["staged_bytes"], failed_file.stat().st_size + 1024)
+        pending_extra.unlink(missing_ok=True)
+
+        # 模拟软件崩溃重启：停掉旧引擎，网络恢复，engine2 自动认领 failed_uploads 并续传
+        self.engine.stop()
+        self.transport.fail_on_url_substr = ""
+        self.transport.put_calls.clear()
+        board2 = direct_transfer.TransferBoard(self.stats)
+        engine2 = direct_transfer.DirectTransferEngine(
+            data_dir=str(self.base),
+            board=board2,
+            client_getter=lambda _acc=None: self.client,
+            max_workers=1,
+        )
+        mgr2 = camera_backup.CameraBackupManager(
+            data_dir=str(self.base / "bk_t8_failed"),
+            yk=yk,
+            transfer_engine=engine2,
+            ffmpeg_getter=lambda: "fake_ffmpeg",
+            log_cb=logs.append,
+        )
+        try:
+            rec = engine2.recover_pending_tasks()
+            self.assertEqual(rec["uploads"], 1)
+            deadline = time.time() + 5.0
+            while time.time() < deadline and (failed_file.exists() or f"{mac}|{a}|{b}" not in mgr2.state["done"]):
+                time.sleep(0.05)
+            self.assertFalse(failed_file.exists(), "续传落云后必须自动清理 failed_uploads 文件")
+            self.assertEqual([f for f in os.listdir(engine2.failed_dir) if f.endswith(".mp4")], [])
+            self.assertIn(f"{mac}|{a}|{b}", mgr2.state["done"])
+            self.assertEqual(mgr2.state["done"][f"{mac}|{a}|{b}"]["cloud"], "ok")
+            # 只补传失败的第 2 片，未重传第 1 片
+            self.assertEqual(len(self.transport.put_calls), 1)
+            self.assertTrue(self.transport.put_calls[0].endswith("/2"))
+        finally:
+            engine2.stop()
+
+    def test_task008_daily_report_timeline48_csv_and_retry_apis(self):
+        """TASK-008 E3：日报聚合 5 项 KPI、异常摄像头置顶、timeline_48、CSV BOM 与重传 API。"""
+        yk = _FakeYdkjClient()
+        names = {"M_OK": "客厅", "M_FAIL": "大门"}
+        mgr = camera_backup.CameraBackupManager(
+            data_dir=str(self.base / "bk_t8_report"),
+            yk=yk,
+            transfer_engine=self.engine,
+            ffmpeg_getter=lambda: "fake_ffmpeg",
+            names_getter=lambda: dict(names),
+            log_cb=lambda _m: None,
+        )
+        date = "2026-12-15"
+        day0, _day1 = mgr._day_range(date)
+        # 客厅：ok + recovered + 先失败后成功（最终 recovered）
+        mgr._append_log({"ts": day0 + 10, "mac": "M_OK", "name": "客厅", "start": day0, "end": day0 + 1800,
+                         "slice": "00:00 → 00:30", "bytes": 1000, "elapsed": 1.2, "status": "ok",
+                         "source": "continuous", "remote": "/摄像头回放/客厅/x1.mp4"})
+        mgr._append_log({"ts": day0 + 2000, "mac": "M_OK", "name": "客厅", "start": day0 + 1800, "end": day0 + 3600,
+                         "slice": "00:30 → 01:00", "bytes": 2000, "elapsed": 2.0, "status": "recovered",
+                         "source": "recovered", "remote": "/摄像头回放/客厅/x2.mp4"})
+        mgr._append_log({"ts": day0 + 3600, "mac": "M_OK", "name": "客厅", "start": day0 + 3600, "end": day0 + 5400,
+                         "slice": "01:00 → 01:30", "bytes": 0, "status": "pull_fail", "err": "timeout"})
+        mgr._append_log({"ts": day0 + 3700, "mac": "M_OK", "name": "客厅", "start": day0 + 3600, "end": day0 + 5400,
+                         "slice": "01:00 → 01:30", "bytes": 3000, "status": "ok", "source": "continuous",
+                         "remote": "/摄像头回放/客厅/x3.mp4"})
+        # 大门：pull_fail + up_fail（未解决）
+        mgr._append_log({"ts": day0 + 5000, "mac": "M_FAIL", "name": "大门", "start": day0, "end": day0 + 1800,
+                         "slice": "00:00 → 00:30", "bytes": 0, "status": "pull_fail", "err": "stream timeout"})
+        mgr._append_log({"ts": day0 + 6000, "mac": "M_FAIL", "name": "大门", "start": day0 + 1800, "end": day0 + 3600,
+                         "slice": "00:30 → 01:00", "bytes": 0, "status": "up_fail", "err": "network down",
+                         "local_path": "/x/failed.mp4"})
+
+        dates = mgr.list_available_record_dates()
+        self.assertIn(date, dates)
+        self.assertIn(time.strftime("%Y-%m-%d"), dates)
+        report = mgr.get_daily_upload_report(date)
+        self.assertEqual(report["date"], date)
+        self.assertIn(date, report["available_dates"])
+        kpi = report["kpi"]
+        self.assertEqual(kpi["ok"], 1)       # 客厅第一片 ok；第二片 recovered；第三片失败被成功覆盖为 recovered
+        self.assertEqual(kpi["recovered"], 2)
+        self.assertEqual(kpi["pending"], 0)
+        self.assertEqual(kpi["pull_fail"], 1)
+        self.assertEqual(kpi["up_fail"], 1)
+        self.assertEqual(kpi["total_fail"], 2)
+        self.assertEqual(kpi["total_bytes"], 6000)
+        self.assertEqual(kpi["cameras_count"], 2)
+        self.assertEqual(kpi["expected"], 96)  # 历史整天 48 槽 × 2 台
+
+        cams = report["per_camera"]
+        self.assertEqual(cams[0]["name"], "大门", "有失败/缺片的摄像头必须置顶")
+        self.assertEqual(cams[0]["fail"], 2)
+        self.assertEqual(cams[1]["name"], "客厅")
+        for c in cams:
+            self.assertEqual(len(c["timeline_48"]), 48)
+            self.assertEqual(c["expected"], 48)
+            for k in ("mac", "name", "expected", "ok", "recovered", "pending", "fail", "bytes", "rate_pct", "timeline_48"):
+                self.assertIn(k, c)
+        tl_ok = cams[1]["timeline_48"]
+        self.assertEqual(tl_ok[0], "ok")
+        self.assertEqual(tl_ok[1], "recovered")
+        self.assertEqual(tl_ok[2], "recovered")
+        self.assertEqual(tl_ok[3], "empty")
+        tl_fail = cams[0]["timeline_48"]
+        self.assertEqual(tl_fail[0], "fail")
+        self.assertEqual(tl_fail[1], "fail")
+        self.assertEqual(tl_fail[2], "empty")
+
+        recs = report["records"]
+        self.assertEqual(len(recs), 5)
+        for r in recs:
+            for k in ("ts", "time_str", "mac", "name", "start", "end", "slice", "source", "bytes",
+                      "elapsed", "status", "cloud_path", "local_path", "err", "retry_hint", "dingtalk_notified"):
+                self.assertIn(k, r)
+        self.assertEqual([r["end"] for r in recs], sorted([r["end"] for r in recs], reverse=True))
+        recovered_from_fail = [r for r in recs if r["mac"] == "M_OK" and r["start"] == day0 + 3600][0]
+        self.assertEqual(recovered_from_fail["status"], "recovered")
+        self.assertIn("failed_folder", report)
+        self.assertEqual(set(report["failed_folder"].keys()), {"path", "file_count", "total_bytes"})
+
+        # CSV UTF-8-BOM 导出
+        csv_path = self.base / "report.csv"
+        n = mgr.export_daily_csv(recs, str(csv_path))
+        self.assertEqual(n, len(recs))
+        raw = csv_path.read_bytes()
+        self.assertTrue(raw.startswith(b"\xef\xbb\xbf"))
+        import csv as _csv
+        with open(csv_path, "r", encoding="utf-8-sig", newline="") as f:
+            rows = list(_csv.reader(f))
+        self.assertEqual(
+            rows[0],
+            ["记录时间", "摄像头", "录像时段", "归档来源", "状态", "大小", "耗时", "云盘路径", "本地路径", "失败原因"],
+        )
+        self.assertEqual(len(rows), 1 + len(recs))
+
+        # 重传 API：清除拉流失败冷却并重新入队
+        key = f"M_FAIL|{day0}|{day0 + 1800}"
+        with mgr.lock:
+            mgr.state["fail"][key] = {
+                "count": 2, "last": time.time(), "fail_until": time.time() + 999, "name": "大门",
+            }
+            mgr._state_dirty = True
+        mgr._save_state(force=True)
+        with mock.patch.object(mgr, "_ensure_workers"):
+            triggered = mgr.retry_failed_for_day(date, mac="M_FAIL")
+        self.assertGreaterEqual(triggered, 1)
+        self.assertNotIn(key, mgr.state["fail"])
+        self.assertIn(key, mgr.queued)
+        # retry_single_slice 对普通失败切片清冷却并入队
+        key2 = f"M_FAIL|{day0 + 1800}|{day0 + 3600}"
+        with mgr.lock:
+            mgr.state["fail"][key2] = {"count": 1, "last": time.time(), "fail_until": time.time() + 99, "name": "大门"}
+            mgr._state_dirty = True
+        with mock.patch.object(mgr, "_ensure_workers"):
+            self.assertTrue(mgr.retry_single_slice("M_FAIL", day0 + 1800, day0 + 3600))
+        self.assertNotIn(key2, mgr.state["fail"])
+
+    def test_task008_dingtalk_dialog_and_mainwindow_nav_offscreen(self):
+        """TASK-008 E4：钉钉设置 3 Tab 离屏无裁切/保存加载一致；主窗口 6 导航页切换与上传记录页几何。"""
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        import logging
+        import app
+        from PySide6.QtCore import Qt
+        from PySide6.QtWidgets import QApplication
+
+        qapp = QApplication.instance() or QApplication([])
+        try:
+            # ---- DingTalkSettingsDialog ----
+            notifier = app.DingTalkNotifier(str(self.base / "dt_dlg"), auto_start=False)
+            notifier.update_config({"webhook_url": "https://oapi.dingtalk.com/robot/send?access_token=tok"})
+            saved = []
+            dlg = app.DingTalkSettingsDialog(None, notifier, lambda: saved.append(True))
+            dlg.show()
+            qapp.processEvents()
+            try:
+                self.assertTrue(bool(dlg.windowFlags() & Qt.MSWindowsFixedSizeDialogHint))
+                self.assertEqual((dlg.width(), dlg.height()), (680, 595))
+                self.assertLessEqual(dlg.minimumSizeHint().width(), dlg.width())
+                self.assertLessEqual(dlg.minimumSizeHint().height(), dlg.height())
+                self.assertLessEqual(dlg.layout().minimumSize().width(), dlg.width())
+                self.assertLessEqual(dlg.layout().minimumSize().height(), dlg.height())
+                self.assertEqual(dlg.tabs.count(), 3)
+                self.assertEqual(
+                    [dlg.tabs.tabText(i) for i in range(3)],
+                    ["1. 机器人连接与安全", "2. 分类推送策略与免打扰", "3. 钉钉卡片消息预览"],
+                )
+                for i in range(3):
+                    dlg.tabs.setCurrentIndex(i)
+                    qapp.processEvents()
+                    page = dlg.tabs.widget(i)
+                    self.assertLessEqual(page.minimumSizeHint().width(), page.width(), f"Tab{i} 宽度裁切")
+                    self.assertLessEqual(page.minimumSizeHint().height(), page.height(), f"Tab{i} 高度裁切")
+                    self.assertLessEqual(page.layout().minimumSize().width(), page.width(), f"Tab{i} 布局宽度裁切")
+                    self.assertLessEqual(page.layout().minimumSize().height(), page.height(), f"Tab{i} 布局高度裁切")
+                self.assertIn("监控备份日报", dlg.txt_preview.toPlainText())
+
+                # 修改并保存，再新建弹窗验证加载一致
+                dlg.chk_enabled.setChecked(True)
+                dlg.ed_webhook.setText("https://oapi.dingtalk.com/robot/send?access_token=abc")
+                dlg.ed_secret.setText("SECdialog_secret")
+                dlg._toggle_secret()
+                self.assertEqual(dlg.ed_secret.echoMode(), app.QLineEdit.Normal)
+                dlg._toggle_secret()
+                self.assertEqual(dlg.ed_secret.echoMode(), app.QLineEdit.Password)
+                dlg.ed_keyword.setText("监控备份自定义")
+                dlg.sp_daily_hour.setValue(7)
+                dlg.sp_daily_minute.setValue(45)
+                dlg.cmb_daily_scope.setCurrentIndex(1)
+                dlg.chk_fail_pull.setChecked(False)
+                dlg.sp_fail_merge.setValue(9)
+                dlg.sp_fail_threshold.setValue(4)
+                dlg.ed_at_mobiles.setText("13800138000")
+                dlg.chk_at_all.setChecked(True)
+                dlg.chk_ok_slice.setChecked(True)
+                dlg.sp_quiet_start.setValue(22)
+                dlg.sp_quiet_end.setValue(6)
+                with mock.patch.object(app.QMessageBox, "critical") as crit:
+                    dlg._save()
+                    self.assertFalse(crit.called)
+                self.assertTrue(saved)
+                cfg = notifier.get_config()
+                self.assertTrue(cfg["enabled"])
+                self.assertEqual(cfg["secret"], "SECdialog_secret")
+                self.assertEqual(cfg["keyword"], "监控备份自定义")
+                self.assertEqual((cfg["daily_hour"], cfg["daily_minute"]), (7, 45))
+                self.assertEqual(cfg["daily_scope"], "today")
+                self.assertFalse(cfg["fail_pull_enabled"])
+                self.assertEqual((cfg["fail_merge_minutes"], cfg["fail_threshold"]), (9, 4))
+                self.assertEqual(cfg["at_mobiles"], "13800138000")
+                self.assertTrue(cfg["at_all"])
+                self.assertTrue(cfg["ok_each_slice_enabled"])
+                self.assertEqual((cfg["quiet_start_hour"], cfg["quiet_end_hour"]), (22, 6))
+
+                dlg2 = app.DingTalkSettingsDialog(None, notifier, lambda: None)
+                dlg2.show()
+                qapp.processEvents()
+                self.assertTrue(dlg2.chk_enabled.isChecked())
+                self.assertEqual(dlg2.ed_webhook.text(), cfg["webhook_url"])
+                self.assertEqual(dlg2.ed_secret.text(), "SECdialog_secret")
+                self.assertEqual(dlg2.ed_keyword.text(), "监控备份自定义")
+                self.assertEqual(dlg2.cmb_daily_scope.currentData(), "today")
+                self.assertFalse(dlg2.chk_fail_pull.isChecked())
+                self.assertEqual(dlg2.sp_fail_merge.value(), 9)
+                self.assertEqual(dlg2.sp_fail_threshold.value(), 4)
+                self.assertTrue(dlg2.chk_at_all.isChecked())
+                self.assertTrue(dlg2.chk_ok_slice.isChecked())
+                dlg2.close()
+            finally:
+                try:
+                    dlg.close()
+                except Exception:
+                    pass
+                qapp.processEvents()
+
+            # ---- MainWindow 6 个导航页 + 上传记录页几何 ----
+            ui_data = self.base / "ui_data"
+            with mock.patch.object(app, "DATA_DIR", ui_data):
+                win = app.MainWindow()
+                win.show()
+                qapp.processEvents()
+                try:
+                    self.assertEqual(len(win._nav_btns), 6)
+                    self.assertEqual(
+                        [b.text().strip() for b in win._nav_btns],
+                        ["云盘文件", "监控备份", "上传记录", "传输队列", "本地挂载", "账号与日志"],
+                    )
+                    self.assertEqual(win.stack.count(), 6)
+                    for i in range(6):
+                        win._switch_page(i)
+                        qapp.processEvents()
+                        self.assertEqual(win.stack.currentIndex(), i)
+                    win._switch_page(2)
+                    qapp.processEvents()
+                    self.assertEqual(win.ur_tabs.count(), 4)
+                    self.assertEqual(win.ur_tabs.tabText(0), "1. 按摄像头汇总（24h覆盖轴）")
+                    self.assertEqual(win.ur_tabs.tabText(1), "2. 逐片上传流水（多维筛选）")
+                    self.assertEqual(win.ur_tabs.tabText(2), "3. 失败与异常中心")
+                    self.assertEqual(win.ur_tabs.tabText(3), "4. 钉钉推送历史")
+                    self.assertEqual(len(win.ur_kpi_labels), 5)
+                    self.assertIn("failed_uploads", win.lbl_ur_failed_banner.text())
+                    self.assertTrue(Path(win.data_dir, "failed_uploads").is_dir())
+                    page = win.stack.widget(2)
+                    self.assertLessEqual(page.minimumSizeHint().width(), page.width(), "上传记录页宽度裁切")
+                    self.assertLessEqual(page.minimumSizeHint().height(), page.height(), "上传记录页高度裁切")
+                    self.assertLessEqual(page.layout().minimumSize().width(), page.width())
+                    self.assertLessEqual(page.layout().minimumSize().height(), page.height())
+                    for i in range(win.ur_tabs.count()):
+                        win.ur_tabs.setCurrentIndex(i)
+                        qapp.processEvents()
+                        p = win.ur_tabs.widget(i)
+                        self.assertLessEqual(p.minimumSizeHint().width(), p.width(), f"上传记录子视图{i}宽度裁切")
+                        self.assertLessEqual(p.minimumSizeHint().height(), p.height(), f"上传记录子视图{i}高度裁切")
+                    bar = app.Timeline24hBar()
+                    bar.set_cells(["ok", "recovered", "pending", "fail"] + ["empty"] * 44)
+                    self.assertEqual(len(bar.cells), 48)
+                    tip = app.Timeline24hBar._cell_tooltip(1, bar.cells[1])
+                    self.assertIn("00:30–01:00", tip)
+                    self.assertIn("补传成功", tip)
+                finally:
+                    win._force_quit = True
+                    try:
+                        win.close()
+                    except Exception:
+                        pass
+                    qapp.processEvents()
+                    try:
+                        win._shutdown_engines()
+                    except Exception:
+                        pass
+        finally:
+            for h in list(logging.getLogger().handlers):
+                fn = getattr(h, "baseFilename", "")
+                if fn.startswith(str(self.base)):
+                    try:
+                        h.close()
+                    except Exception:
+                        pass
+                    logging.getLogger().removeHandler(h)
+
+
+    def test_task008_dingtalk_daily_scheduler_template_and_preview(self):
+        """TASK-008 E1 补充：定时日报到点触发/同日防重、模板渲染与每日附加开关。"""
+        import dingtalk_notifier as dn
+
+        calls = []
+        sessions = []
+
+        def factory():
+            sess = SimpleNamespace(closed=False, last_resp=None)
+
+            def post(url, json=None, timeout=None):
+                calls.append((url, dict(json or {}), timeout))
+                resp = SimpleNamespace(status_code=200, content=b"{}", closed=False)
+                resp.json = lambda: {"errcode": 0, "errmsg": "ok"}
+                resp.close = lambda: setattr(resp, "closed", True)
+                sess.last_resp = resp
+                return resp
+
+            sess.post = post
+            sess.close = lambda: setattr(sess, "closed", True)
+            sessions.append(sess)
+            return sess
+
+        clock = [time.mktime((2026, 12, 18, 8, 30, 0, 0, 0, -1))]
+        report = {
+            "date": "2026-12-18",
+            "available_dates": ["2026-12-18"],
+            "kpi": {"expected": 48, "ok": 46, "recovered": 1, "pending": 0,
+                    "pull_fail": 1, "up_fail": 0, "total_fail": 1,
+                    "total_bytes": 12345678, "cameras_count": 1},
+            "per_camera": [{"mac": "M1", "name": "客厅", "expected": 48, "ok": 46,
+                            "recovered": 1, "pending": 0, "fail": 1, "bytes": 12345678,
+                            "rate_pct": 97.9, "timeline_48": ["ok"] * 48}],
+            "records": [{"name": "客厅", "slice": "10:00 → 10:30", "status": "pull_fail",
+                         "err": "https://cdn.test/a?session=secret 13800138000 超时"}],
+            "failed_folder": {"path": "/x", "file_count": 0, "total_bytes": 0},
+        }
+        n = dn.DingTalkNotifier(
+            data_dir=str(self.base / "dt_daily"),
+            report_provider=lambda d: report,
+            sys_status_provider=lambda: {"disk_free_gb": 88.5, "cache_used_gb": 0.5,
+                                         "cache_max_gb": 10, "pending_tasks": 0, "auth_ok": True},
+            auto_start=False,
+            session_factory=factory,
+            clock=lambda: clock[0],
+            log_cb=lambda _m: None,
+        )
+        n.update_config({
+            "enabled": True, "webhook_url": "https://oapi.dingtalk.com/robot/send?access_token=dtok",
+            "secret": "SECdaily", "keyword": "监控备份",
+            "daily_enabled": True, "daily_hour": 8, "daily_minute": 30, "daily_scope": "today",
+            "daily_include_cameras": True, "daily_include_failures": True, "daily_include_system": True,
+            "quiet_enabled": True, "quiet_start_hour": 23, "quiet_end_hour": 7,
+        })
+        title, md = dn.render_daily_markdown(report, n.sys_status_provider())
+        self.assertIn("监控备份日报 2026-12-18", title)
+        self.assertIn("应传切片：48", md)
+        self.assertIn("客厅", md)
+        self.assertIn("https://cdn.test/a?...", md)
+        self.assertNotIn("session=secret", md)
+        self.assertNotIn("13800138000", md)
+        self.assertIn("138****8000", md)
+        self.assertIn("磁盘剩余：88.5 GB", md)
+
+        # 到点触发一次，第二次同日不再重复
+        self.assertTrue(n.check_daily(now=clock[0]))
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(n.get_config()["last_daily_sent_day"], "2026-12-18")
+        self.assertFalse(n.check_daily(now=clock[0] + 30))
+        self.assertEqual(len(calls), 1)
+        sent = calls[0][1]["markdown"]
+        self.assertIn("监控备份日报 2026-12-18", sent["title"])
+        self.assertIn("监控备份", sent["title"])  # 关键词补齐
+        self.assertEqual(n.list_history(limit=5)[0]["category"], "daily")
+
+        # 日报附加开关：关闭摄像头/失败/系统状态后不渲染对应块
+        n.update_config({"daily_include_cameras": False, "daily_include_failures": False,
+                         "daily_include_system": False, "last_daily_sent_day": ""})
+        # 清掉此前的 daily 历史以便观察新发送
+        clock[0] += 86400
+        self.assertTrue(n.send_daily("2026-12-18", manual=True))
+        text2 = calls[-1][1]["markdown"]["text"]
+        self.assertNotIn("摄像头概览", text2)
+        self.assertNotIn("失败与异常", text2)
+        self.assertNotIn("系统状态", text2)
+
+    def test_task008_retry_all_failed_and_ledger_local_path_preserve(self):
+        """TASK-008 B 补充：journal.update_local_path 保留断点；retry_all_failed_backups 从 failed_uploads 续传并清理。"""
+        mac = "112233445566"
+        a = int(time.mktime(time.strptime("2026-12-18 13:00:00", "%Y-%m-%d %H:%M:%S")))
+        b = a + 1800
+        # 1) update_local_path 保留 file_id/upload_id/parts_done/sha256
+        f = self.base / "ledger_old.mp4"
+        f.write_bytes(b"L" * 1024)
+        jkey = self.engine.journal.make_key(self.client.account, "/摄像头回放/客厅/2026-12-18/1300-1330.mp4", str(f))
+        self.engine.journal.register_intent(
+            key=jkey, account=self.client.account, local_path=str(f), cloud_dir="/摄像头回放/客厅/2026-12-18",
+            cloud_name="1300-1330.mp4", size=1024, scope="backup", overwrite_mode="skip_if_larger",
+            delete_local_on_success=True, backup_meta={"mac": mac, "start": a, "end": b, "name": "客厅"},
+        )
+        self.engine.journal.mark_started(
+            key=jkey, account=self.client.account, parent_id="/", sha256="ABC123",
+            file_id="fid_keep", upload_id="up_keep", part_size=1024,
+        )
+        self.engine.journal.mark_part_done(jkey, 1)
+        fnew = self.base / "ledger_new.mp4"
+        self.assertTrue(self.engine.journal.update_local_path(jkey, str(fnew)))
+        row = self.engine.journal.tasks[jkey]
+        self.assertEqual(row["file_id"], "fid_keep")
+        self.assertEqual(row["upload_id"], "up_keep")
+        self.assertEqual(row["parts_done"], [1])
+        self.assertEqual(row["sha256"], "ABC123")
+        self.assertEqual(os.path.abspath(row["local_path"]), os.path.abspath(str(fnew)))
+        self.engine.journal.finish(jkey)
+
+        # 2) _build_failed_filename 可读命名
+        fn = self.engine._build_failed_filename(
+            {"mac": mac, "start": a, "end": b, "name": "大门高柱"}, str(f)
+        )
+        self.assertTrue(fn.endswith(".mp4"))
+        self.assertIn("2026-12-18", fn)
+        self.assertIn("大门高柱", fn)
+        self.assertIn("1300-1330", fn)
+        self.assertIn(mac, fn)
+        self.assertNotIn("/", fn)
+        self.assertNotIn(":", fn)
+        # 兼容两种孤儿文件名格式匹配
+        self.assertIsNotNone(self.engine._ORPHAN_RE.match(fn))
+        self.assertIsNotNone(self.engine._ORPHAN_RE.match(f"bk_{mac}_{a}_{b}.mp4"))
+
+        # 3) 模拟退避失败后 retry_all_failed_backups 立即重传并清理 failed_uploads
+        mgr = camera_backup.CameraBackupManager(
+            data_dir=str(self.base / "bk_retry_all"),
+            yk=_FakeYdkjClient(),
+            transfer_engine=self.engine,
+            ffmpeg_getter=lambda: "fake_ffmpeg",
+            log_cb=lambda _m: None,
+        )
+        staged = Path(self.engine.staging_dir) / f"cam__客厅__2026-12-18__1300-1330__{mac}_{a}_{b}.mp4"
+        staged.write_bytes(os.urandom(64 * 1024))
+        self.transport.fail_on_url_substr = "/1"
+        self.engine.RETRY_BASE_SEC = 300.0
+        meta = {"job_key": f"{mac}|{a}|{b}", "mac": mac, "start": a, "end": b,
+                "name": "客厅", "dur": 1800, "partial": False}
+        with mock.patch("direct_transfer.time.sleep", return_value=None):
+            tid = self.engine.enqueue_staged_backup(
+                staged_path=str(staged), cloud_dir_path="/摄像头回放/客厅/2026-12-18",
+                cloud_name="1300-1330.mp4", account=self.client.account, backup_meta=meta,
+            )
+            deadline = time.time() + 5.0
+            failed_file = None
+            while time.time() < deadline:
+                files = [x for x in os.listdir(self.engine.failed_dir) if x.endswith(".mp4")]
+                st_task = (self.board.get_task(tid) or {}).get("state")
+                with self.engine._jobs_lock:
+                    in_failed_q = tid in self.engine._failed_jobs
+                if files and not staged.exists() and st_task == "failed" and in_failed_q:
+                    failed_file = Path(self.engine.failed_dir) / files[0]
+                    break
+                time.sleep(0.02)
+        self.assertIsNotNone(failed_file)
+        self.assertEqual((self.board.get_task(tid) or {}).get("state"), "failed")
+        self.transport.fail_on_url_substr = ""
+        self.transport.put_calls.clear()
+        n = self.engine.retry_all_failed_backups(mac=mac)
+        self.assertEqual(n, 1)
+        deadline = time.time() + 5.0
+        while time.time() < deadline and failed_file.exists():
+            time.sleep(0.05)
+        self.assertFalse(failed_file.exists())
+        self.assertEqual(self.engine.get_failed_folder_stats()["file_count"], 0)
+        self.assertEqual([x for x in self.engine.journal.pending_tasks() if x.get("key") == jkey], [])
+        self.assertTrue(self.transport.put_calls, "应触发真实分片 PUT 重传")
+        self.assertIn(f"{mac}|{a}|{b}", mgr.state["done"])
 
 
 if __name__ == "__main__":

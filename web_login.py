@@ -17,6 +17,8 @@ import threading
 import time
 import urllib.request
 
+import token_store
+
 WEB_URL = "https://video.komect.com/ydkj/"
 CHROME_CANDIDATES = [
     r"C:\Program Files\Google\Chrome\Application\chrome.exe",
@@ -105,6 +107,8 @@ class MiniWS(object):
                 n = struct.unpack("!H", self._recv_exact(2))[0]
             elif n == 127:
                 n = struct.unpack("!Q", self._recv_exact(8))[0]
+            if n > 16 * 1024 * 1024:
+                raise RuntimeError("WebSocket 单帧过大: %d" % n)
             mask = self._recv_exact(4) if masked else None
             payload = self._recv_exact(n)
             if mask:
@@ -124,11 +128,17 @@ class MiniWS(object):
         mid = self._id
         self._send_frame(0x1, json.dumps({"id": mid, "method": method, "params": params or {}}).encode())
         deadline = time.time() + timeout
-        while time.time() < deadline:
+        while True:
+            remain = deadline - time.time()
+            if remain <= 0:
+                raise RuntimeError("CDP 超时: %s" % method)
+            try:
+                self.sock.settimeout(max(0.05, remain))
+            except OSError:
+                pass
             msg = json.loads(self.recv_text())
             if msg.get("id") == mid:
                 return msg
-        raise RuntimeError("CDP 超时: %s" % method)
 
     def close(self):
         try:
@@ -165,7 +175,12 @@ def import_tokens(timeout=600, on_log=None, keep_open=False):
     if not exe:
         return {"error": "没找到 Chrome/Edge，请先安装 Chrome"}
     port = _free_port()
-    prof = tempfile.mkdtemp(prefix="_aijia_weblogin_")
+    try:
+        tmp_root = os.path.join(str(token_store.APP_DIR), "weblogin_tmp")
+        os.makedirs(tmp_root, exist_ok=True)
+    except Exception:
+        tmp_root = None
+    prof = tempfile.mkdtemp(prefix="_aijia_weblogin_", dir=tmp_root)
     args = [
         exe,
         "--remote-debugging-port=%d" % port,
@@ -203,11 +218,17 @@ def import_tokens(timeout=600, on_log=None, keep_open=False):
         log("窗口已打开，请在浏览器里扫码或短信登录（最多等 %d 分钟）" % (timeout // 60))
         deadline = time.time() + timeout
         while time.time() < deadline:
+            if proc.poll() is not None:
+                return {"error": "检测到浏览器窗口已关闭，登录导入已中止，请重新点击「网页导入」"}
             try:
                 r = ws.call("Runtime.evaluate", {"expression": READ_JS, "returnByValue": True}, timeout=15)
                 raw = (r.get("result") or {}).get("result", {}).get("value")
                 data = json.loads(raw) if raw else {}
-            except Exception:
+            except Exception as exc:
+                if proc.poll() is not None:
+                    return {"error": "检测到浏览器窗口已关闭，登录导入已中止，请重新点击「网页导入」"}
+                if "WebSocket" in str(exc) or "CDP 超时" in str(exc):
+                    return {"error": "浏览器调试连接已断开，请重新点击「网页导入」"}
                 data = {}
             if data.get("t") and data.get("s"):
                 log("已读到登录凭证，正在导入")
@@ -230,4 +251,15 @@ def import_tokens(timeout=600, on_log=None, keep_open=False):
                 proc.terminate()
             except Exception:
                 pass
+            try:
+                proc.wait(timeout=3)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                try:
+                    proc.wait(timeout=2)
+                except Exception:
+                    pass
             shutil.rmtree(prof, ignore_errors=True)

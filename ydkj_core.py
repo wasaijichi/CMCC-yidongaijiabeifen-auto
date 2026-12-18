@@ -19,6 +19,7 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
 import os
 import random
 import string
@@ -28,6 +29,14 @@ import uuid
 from urllib.parse import quote, unquote
 from urllib import request as urlreq
 from urllib.error import HTTPError, URLError
+
+log = logging.getLogger("ydkj")
+
+try:
+    from yun139_client import sanitize_log_text  # 统一日志脱敏工具（如有）
+except Exception:  # pragma: no cover - 保持 ydkj_core 可独立运行
+    def sanitize_log_text(text):  # type: ignore
+        return str(text or "")
 
 # ============ 免疫系统代理 ============
 # urlopen 默认读取 Windows 系统代理(注册表)与环境变量;
@@ -42,10 +51,12 @@ def _open(req, timeout):
 
 
 def _mask_val(v):
-    """脱敏：短值原样，长值只留前 4 位 + 长度"""
+    """脱敏：任意非空敏感值都不明文返回（短值只留首字符，长值只留前 4 位 + 长度）。"""
     s = str(v)
+    if not s:
+        return ""
     if len(s) <= 8:
-        return s
+        return s[0] + "***"
     return s[:4] + "...(%d)" % len(s)
 
 
@@ -342,17 +353,25 @@ class YdkjClient:
     def _save_state(self):
         if not self.state_file:
             return
-        st = {'device_id': self.device_id, 'vss_token': self.vss_token,
-              'phone': self.phone, 'sd_token': self.sd_token,
-              'refresh_token': self.refresh_token,
-              'token_expire': self.token_expire,
-              'vss_expire': self.vss_expire,
-              'saved_at': int(time.time())}
-        d = os.path.dirname(self.state_file)
-        if d and not os.path.exists(d):
-            os.makedirs(d, exist_ok=True)
-        with open(self.state_file, 'w', encoding='utf-8') as f:
-            json.dump(st, f, ensure_ascii=False, indent=2)
+        with self._lock:
+            st = {'device_id': self.device_id, 'vss_token': self.vss_token,
+                  'phone': self.phone, 'sd_token': self.sd_token,
+                  'refresh_token': self.refresh_token,
+                  'token_expire': self.token_expire,
+                  'vss_expire': self.vss_expire,
+                  'saved_at': int(time.time())}
+            d = os.path.dirname(self.state_file)
+            if d and not os.path.exists(d):
+                os.makedirs(d, exist_ok=True)
+            tmp = self.state_file + '.tmp'
+            with open(tmp, 'w', encoding='utf-8') as f:
+                json.dump(st, f, ensure_ascii=False, indent=2)
+                f.flush()
+                try:
+                    os.fsync(f.fileno())
+                except OSError:
+                    pass
+            os.replace(tmp, self.state_file)
 
     # ---------- 登录 ----------
     def query_qrcode(self):
@@ -451,11 +470,11 @@ class YdkjClient:
                              {'phone': self.phone, 'refreshToken': self.refresh_token},
                              self.vss_token)
             except Exception as e:
-                print('[ydkj] refreshVssToken err: %s' % str(e)[:120], flush=True)
+                log.warning("refreshVssToken err: %s", type(e).__name__)
                 return None
             if not isinstance(r, dict) or str(r.get('code')) != '0':
                 if str(r.get('code')) != '1008':
-                    print('[ydkj] refreshVssToken: %s' % json.dumps(r, ensure_ascii=False)[:160], flush=True)
+                    log.warning("refreshVssToken failed: code=%s", str(r.get('code')) if isinstance(r, dict) else '?')
                 return None
             d = r.get('data') or {}
             tok = d.get('token')
@@ -700,13 +719,27 @@ class YdkjAccountPool:
                 os.makedirs(d, exist_ok=True)
             if os.path.exists(self.state_file):
                 try:
-                    with open(self.state_file, 'rb') as rf, open(self.state_file + '.bak', 'wb') as wf:
-                        wf.write(rf.read())
+                    with open(self.state_file, 'rb') as rf:
+                        raw = rf.read()
+                    bak_tmp = self.state_file + '.bak.tmp'
+                    with open(bak_tmp, 'wb') as wf:
+                        wf.write(raw)
+                        wf.flush()
+                        try:
+                            os.fsync(wf.fileno())
+                        except OSError:
+                            pass
+                    os.replace(bak_tmp, self.state_file + '.bak')
                 except OSError:
                     pass
             tmp = self.state_file + '.tmp'
             with open(tmp, 'w', encoding='utf-8') as f:
                 json.dump(payload, f, ensure_ascii=False, indent=2)
+                f.flush()
+                try:
+                    os.fsync(f.fileno())
+                except OSError:
+                    pass
             os.replace(tmp, self.state_file)
 
     # ---------- 账号增删查 ----------
@@ -809,18 +842,18 @@ class YdkjAccountPool:
 
     # ---------- 网页导入 & 扫码辅助 ----------
     def apply_web_tokens(self, vss_token, sd_token=None, phone=None):
+        ph = str(phone or '').strip()
         with self._lock:
-            ph = str(phone or '').strip()
-            if ph and ph in self.accounts:
-                c = self.accounts[ph]
-            else:
-                c = YdkjClient(state_file=None)
-            res = c.apply_web_tokens(vss_token, sd_token=sd_token, phone=ph or None)
-            real_phone = str(c.phone or ph or f'web_{int(time.time())}').strip()
-            c.phone = real_phone
-            self.add_or_update_client(c)
-            res['phone'] = real_phone
-            return res
+            c = self.accounts.get(ph) if ph and ph in self.accounts else None
+        if c is None:
+            c = YdkjClient(state_file=None)
+        # 网络 third_login 与磁盘 I/O 不持有账号池锁，避免阻塞其他账号/设备查询
+        res = c.apply_web_tokens(vss_token, sd_token=sd_token, phone=ph or None)
+        real_phone = str(c.phone or ph or f'web_{int(time.time())}').strip()
+        c.phone = real_phone
+        self.add_or_update_client(c)
+        res['phone'] = real_phone
+        return res
 
     # ---------- 批量续期 ----------
     def refresh_vss_token(self, min_hours=6):
@@ -923,9 +956,9 @@ class YdkjAccountPool:
 if __name__ == '__main__':
     import sys
     base = os.path.dirname(os.path.abspath(__file__))
-    c = YdkjClient(state_file=os.path.join(base, '.data', 'ydkj_state.json'))
+    c = YdkjClient(state_file=os.path.join(base, 'data', 'ydkj_state.json'))
     if '--check' in sys.argv:
-        print('logged_in:', c.logged_in(), '| phone:', c.phone)
+        print('logged_in:', c.logged_in(), '| phone:', _mask_val(c.phone))
         if c.logged_in():
             try:
                 devs = c.get_devices(force=True)
