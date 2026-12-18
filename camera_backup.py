@@ -1737,92 +1737,342 @@ class CameraBackupManager:
             ed //= 1000
         return st, ed
 
-    def _sample_one_camera_bps(self, mac: str, seconds: int = 7) -> tuple[float, str]:
-        """单台摄像头云回放采样 6–8 秒实测码率：优先白天时段（08:00–18:00）片段，测完立即删除临时 .ts。"""
+    @staticmethod
+    def _day_night_seconds(a: int, b: int) -> tuple[int, int]:
+        """把 [a, b] 切片按本地时间拆成白天(08:00–18:00)与夜间秒数。"""
+        try:
+            a_i, b_i = int(a), int(b)
+        except (TypeError, ValueError):
+            return 0, 0
+        dur = max(0, b_i - a_i)
+        if dur <= 0:
+            return 0, 0
+        day_secs = 0
+        lt = time.localtime(a_i)
+        try:
+            cur_mid = int(time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, 0, 0, 0, 0, 0, -1)))
+        except (OverflowError, OSError, ValueError):
+            # Windows mktime 对 1970 前/边界本地时间可能拒绝；用起始小时近似估算
+            h = int(lt.tm_hour)
+            day_secs = dur if 8 <= h < 18 else 0
+            return max(0, min(dur, day_secs)), dur - max(0, min(dur, day_secs))
+        end_ts = b_i
+        while cur_mid < end_ts:
+            d_s = cur_mid + 8 * 3600
+            d_e = cur_mid + 18 * 3600
+            ov = min(end_ts, d_e) - max(a_i, d_s)
+            if ov > 0:
+                day_secs += int(ov)
+            try:
+                nxt_lt = time.localtime(cur_mid + 86400)
+                nxt_mid = int(time.mktime((nxt_lt.tm_year, nxt_lt.tm_mon, nxt_lt.tm_mday, 0, 0, 0, 0, 0, -1)))
+            except (OverflowError, OSError, ValueError):
+                break
+            if nxt_mid <= cur_mid:
+                break
+            cur_mid = nxt_mid
+        day_secs = max(0, min(dur, day_secs))
+        return day_secs, dur - day_secs
+
+    def _history_per_camera_stats(self) -> dict[str, dict]:
+        """逐台统计历史归档的白天/夜间字节与时长，用于昼夜加权校准。"""
+        per: dict[str, dict] = {}
+        with self.lock:
+            items = list((self.state.get("done") or {}).items())
+        for k, rec in items:
+            if not isinstance(rec, dict):
+                continue
+            parts = str(k).split("|")
+            if len(parts) != 3:
+                continue
+            try:
+                a, b = int(parts[1]), int(parts[2])
+                n = int(rec.get("bytes") or 0)
+            except (TypeError, ValueError):
+                continue
+            if b <= a or n <= 0:
+                continue
+            day_s, night_s = self._day_night_seconds(a, b)
+            dur = float(b - a)
+            day_b = float(n) * (day_s / dur) if day_s > 0 else 0.0
+            night_b = float(n) * (night_s / dur) if night_s > 0 else 0.0
+            d = per.setdefault(parts[0], {
+                "total_bytes": 0.0, "total_secs": 0, "day_bytes": 0.0, "day_secs": 0,
+                "night_bytes": 0.0, "night_secs": 0,
+            })
+            d["total_bytes"] += float(n)
+            d["total_secs"] += int(b - a)
+            d["day_bytes"] += day_b
+            d["day_secs"] += day_s
+            d["night_bytes"] += night_b
+            d["night_secs"] += night_s
+        out: dict[str, dict] = {}
+        for mac, d in per.items():
+            total_secs = int(d["total_secs"])
+            day_secs = int(d["day_secs"])
+            night_secs = int(d["night_secs"])
+            d = dict(d)
+            d["total_bps"] = (d["total_bytes"] / float(total_secs)) if total_secs > 0 else 0.0
+            d["day_bps"] = (d["day_bytes"] / float(day_secs)) if day_secs > 0 else 0.0
+            d["night_bps"] = (d["night_bytes"] / float(night_secs)) if night_secs > 0 else 0.0
+            d["has_full_day"] = bool(total_secs >= 7200 and day_secs >= 1800 and d["total_bytes"] > 0)
+            d["night_only"] = bool(night_secs >= 600 and day_secs < 1800 and d["night_bytes"] > 0)
+            out[mac] = d
+        return out
+
+    @staticmethod
+    def _parse_ffmpeg_out_time_us(stdout) -> float:
+        """解析 FFmpeg -progress pipe:1 输出中的 out_time_us（微秒）并返回秒数。"""
+        if not stdout:
+            return 0.0
+        try:
+            txt = stdout.decode("utf-8", "replace") if isinstance(stdout, (bytes, bytearray)) else str(stdout)
+        except Exception:
+            return 0.0
+        val = 0
+        for line in txt.splitlines():
+            line = line.strip()
+            if line.startswith("out_time_us="):
+                try:
+                    us = int(line.split("=", 1)[1].strip())
+                    if us > val:
+                        val = us
+                except (TypeError, ValueError):
+                    continue
+        return (val / 1e6) if val > 0 else 0.0
+
+    def _pull_sample_clip(self, mac: str, win_start: int, win_end: int,
+                          clip_secs: int) -> tuple[float, float, str]:
+        """单点采样：避开窗口末尾 10 秒申请 clip+25 秒播放列表，FFmpeg -t 精准截取；失败更早中点重试 1 次。"""
+        ff = self.ff()
+        if not ff:
+            return 0.0, 0.0, "FFmpeg不可用"
+        try:
+            ws_i, we_i = int(win_start), int(win_end)
+        except (TypeError, ValueError):
+            return 0.0, 0.0, "无回放段"
+        span = we_i - ws_i
+        if span < 8:
+            return 0.0, 0.0, "无回放段"
+        safe_end = we_i - 10
+        avail = max(0, safe_end - ws_i)
+        try:
+            clip_eff = max(1, min(int(clip_secs or 20), max(1, int(span) - 4), max(1, avail)))
+        except (TypeError, ValueError):
+            clip_eff = max(1, min(20, max(1, span - 4)))
+        req_len = min(span, clip_eff + 25)
+        primary_start = max(ws_i, we_i - req_len)
+        if req_len >= span:
+            retry_start = ws_i
+        else:
+            retry_start = ws_i + max(0, (span - req_len) // 2)
+            if retry_start >= primary_start:
+                retry_start = max(ws_i, primary_start - max(5, req_len // 2))
+        starts = [primary_start, retry_start]
+        last_reason = "样本过小"
+        for attempt, req_start in enumerate(starts):
+            req_end = min(we_i, req_start + clip_eff + 25)
+            sample_ts = os.path.join(
+                self.tmp_dir,
+                f"_bitrate_probe_{_safe_name(mac, 'cam')}_{time.time_ns()}_{attempt}.ts",
+            )
+            try:
+                try:
+                    pb = self.yk.create_playback(mac, int(req_start) * 1000, int(req_end) * 1000)
+                except subprocess.TimeoutExpired:
+                    last_reason = "拉流超时"
+                    continue
+                except Exception:
+                    last_reason = "回放接口失败"
+                    continue
+                url = (pb or {}).get("url")
+                if not url:
+                    last_reason = "回放接口失败"
+                    continue
+                cmd = [
+                    ff, "-hide_banner", "-loglevel", "error",
+                    "-threads", "2",
+                    "-analyzeduration", "3000000",
+                    "-probesize", "3000000",
+                    "-reconnect", "1",
+                    "-reconnect_streamed", "1",
+                    "-reconnect_delay_max", "5",
+                    "-rw_timeout", "25000000",
+                    "-progress", "pipe:1",
+                    "-nostats",
+                    *self._ffmpeg_hls_input_args(url),
+                    "-user_agent", UA, "-referer", "https://video.komect.com/",
+                    "-i", url,
+                    "-map", "0:v:0", "-map", "0:a:0?",
+                    "-c", "copy", "-t", str(clip_eff),
+                    "-avoid_negative_ts", "make_zero",
+                    "-threads", "2",
+                    "-f", "mpegts", "-y", sample_ts,
+                ]
+                try:
+                    rc, out, err = self._run_subprocess(
+                        cmd,
+                        timeout=45,
+                        creationflags=LOW_PRIORITY_CREATE_FLAGS,
+                        env=self._ffmpeg_clean_env(),
+                    )
+                except subprocess.TimeoutExpired:
+                    last_reason = "拉流超时"
+                    continue
+                except Exception as exc:
+                    msg = str(exc).lower()
+                    last_reason = "拉流超时" if ("超时" in str(exc) or "timeout" in msg or "timed out" in msg) else "拉流失败"
+                    continue
+                try:
+                    rc = int(rc)
+                except (TypeError, ValueError):
+                    rc = -1
+                sz = os.path.getsize(sample_ts) if os.path.isfile(sample_ts) else 0
+                if rc != 0:
+                    err_txt = ""
+                    try:
+                        err_txt = (err or b"").decode("utf-8", "replace").lower() if isinstance(err, (bytes, bytearray)) else str(err or "").lower()
+                    except Exception:
+                        err_txt = ""
+                    if "timeout" in err_txt or "timed out" in err_txt:
+                        last_reason = "拉流超时"
+                    elif sz < 32 * 1024:
+                        last_reason = "样本过小"
+                    else:
+                        last_reason = "拉流失败"
+                    continue
+                if sz < 32 * 1024:
+                    last_reason = "样本过小"
+                    continue
+                dur = 0.0
+                try:
+                    _vc, _ac, dur = self._probe_video_codec(sample_ts)
+                    dur = float(dur or 0.0)
+                except Exception:
+                    dur = 0.0
+                if dur < 2.0:
+                    dur = self._parse_ffmpeg_out_time_us(out)
+                if dur < 2.0 and rc == 0 and sz >= 32 * 1024:
+                    dur = float(clip_eff)
+                if dur < 2.0:
+                    last_reason = "样本过小"
+                    continue
+                return float(sz), float(dur), ""
+            finally:
+                if os.path.exists(sample_ts):
+                    try:
+                        os.remove(sample_ts)
+                    except OSError:
+                        pass
+        return 0.0, 0.0, last_reason
+
+    def _sample_one_camera_bps(self, mac: str, name: str = "", target_secs: int = 20,
+                               **kwargs) -> tuple[float, str, str]:
+        """单台摄像头双时段白天精准采样，返回 (bps, source_label, fail_reason)，失败不静默。"""
+        if "seconds" in kwargs and target_secs == 20:
+            try:
+                target_secs = int(kwargs.get("seconds") or 20)
+            except (TypeError, ValueError):
+                target_secs = 20
+        display = name or mac
+
+        def _fail(reason: str):
+            why = sanitize_log_text(str(reason or "未知原因"))[:80]
+            try:
+                self.log(sanitize_log_text(f"[backup] 码率采样失败 {display}: {why}"))
+            except Exception:
+                pass
+            return 0.0, "", why
+
         ff = self.ff()
         if not ff or not mac:
-            return 0.0, ""
+            return _fail("FFmpeg不可用" if not ff else "无回放段")
         try:
-            secs = max(6, min(8, int(seconds or 7)))
+            dual_clip = max(8, min(25, int(target_secs or 20)))
         except (TypeError, ValueError):
-            secs = 7
+            dual_clip = 20
         now = int(time.time())
         try:
-            chs = self.yk.get_playback_channels(mac, now - 86400, now - 300) or []
+            chs = self.yk.get_playback_channels(mac, now - 86400, now - 600) or []
         except Exception:
-            return 0.0, ""
+            return _fail("回放接口失败")
 
         segs: list[tuple[int, int]] = []
         for seg in chs:
             st, ed = self._seg_time_bounds(seg)
-            if st <= 0 or (ed - st) < max(20, secs + 5):
-                continue
-            segs.append((st, ed))
+            if st > 0 and ed > st:
+                segs.append((st, ed))
         if not segs:
-            return 0.0, ""
+            return _fail("无回放段")
 
-        # 与本地白天时段（08:00–18:00）求交集：即使摄像头为 24h 连续一整段录像、在夜间测速也能精准采样到白天高码率段
-        day_windows: list[tuple[int, int]] = []
         base_lt = time.localtime(now)
         today_mid = int(time.mktime((base_lt.tm_year, base_lt.tm_mon, base_lt.tm_mday, 0, 0, 0, 0, 0, -1)))
-        for day_off in (-86400, 0):
-            d_s = today_mid + day_off + 8 * 3600
-            d_e = today_mid + day_off + 18 * 3600
-            for st, ed in segs:
-                ov_s = max(st, d_s)
-                ov_e = min(ed, d_e)
-                if ov_e - ov_s >= max(20, secs + 5):
-                    day_windows.append((ov_s, ov_e))
 
-        pool = day_windows or segs
-        st, ed = max(pool, key=lambda x: x[1])  # 最近的白天有效窗口（无白天段则取最近有效段）
-        sample_start = max(st, ed - secs - 2)
-        if sample_start + secs > ed:
-            sample_start = max(st, ed - secs)
-        sample_end = min(ed, sample_start + secs)
-        if sample_end - sample_start < 4:
-            return 0.0, ""
-        sample_ts = os.path.join(
-            self.tmp_dir,
-            f"_bitrate_probe_{_safe_name(mac, 'cam')}_{time.time_ns()}.ts",
-        )
-        try:
-            pb = self.yk.create_playback(mac, sample_start * 1000, sample_end * 1000)
-            url = (pb or {}).get("url")
-            if not url:
-                return 0.0, ""
-            cmd = [
-                ff, "-hide_banner", "-loglevel", "error",
-                "-threads", "2",
-                *self._ffmpeg_hls_input_args(url),
-                "-user_agent", UA, "-referer", "https://video.komect.com/",
-                "-rw_timeout", "15000000",
-                "-i", url,
-                "-map", "0:v:0", "-map", "0:a:0?",
-                "-c", "copy", "-t", str(sample_end - sample_start),
-                "-threads", "2",
-                "-f", "mpegts", "-y", sample_ts,
-            ]
-            self._run_subprocess(
-                cmd,
-                timeout=35,
-                creationflags=LOW_PRIORITY_CREATE_FLAGS,
-                env=self._ffmpeg_clean_env(),
-            )
-            if os.path.isfile(sample_ts):
-                sz = os.path.getsize(sample_ts)
-                _, _, dur = self._probe_video_codec(sample_ts)
-                if sz >= 16 * 1024 and dur >= 2.0:
-                    return sz / float(dur), f"爱家云回放实测({dur:.0f}秒样本)"
-        except Exception:
-            pass
-        finally:
-            if os.path.exists(sample_ts):
-                try:
-                    os.remove(sample_ts)
-                except OSError:
-                    pass
-        return 0.0, ""
+        def _intersect(win_s: int, win_e: int) -> list[tuple[int, int]]:
+            out = []
+            for st, ed in segs:
+                s = max(st, win_s)
+                e = min(ed, win_e)
+                if e - s > 0:
+                    out.append((s, e))
+            return out
+
+        morning: list[tuple[int, int]] = []
+        afternoon: list[tuple[int, int]] = []
+        wide: list[tuple[int, int]] = []
+        for off in (-86400, 0):
+            bd = today_mid + off
+            morning.extend(_intersect(bd + 9 * 3600, bd + 12 * 3600))
+            afternoon.extend(_intersect(bd + 14 * 3600, bd + 17 * 3600))
+            wide.extend(_intersect(bd + 8 * 3600, bd + 18 * 3600))
+
+        def _best(lst: list[tuple[int, int]], min_len: int = 0):
+            vals = [x for x in lst if (x[1] - x[0]) >= min_len]
+            return max(vals, key=lambda x: x[1]) if vals else None
+
+        m_best = _best(morning, 35)
+        a_best = _best(afternoon, 35)
+        last_reason = ""
+        if m_best is not None and a_best is not None:
+            parts: list[tuple[float, float]] = []
+            for win in (m_best, a_best):
+                sz, dur, reason = self._pull_sample_clip(mac, win[0], win[1], dual_clip)
+                if sz > 0 and dur > 0:
+                    parts.append((sz, dur))
+                elif reason:
+                    last_reason = reason
+            if len(parts) == 2:
+                total_sz = sum(x[0] for x in parts)
+                total_dur = sum(x[1] for x in parts)
+                return total_sz / total_dur, f"双时段白天实测({int(round(total_dur))}秒)", ""
+            if len(parts) == 1:
+                total_sz, total_dur = parts[0]
+                return total_sz / total_dur, f"白天实测({int(round(total_dur))}秒) · 爱家云回放实测", ""
+
+        single_win = m_best or a_best
+        src_prefix = "白天实测"
+        if single_win is None:
+            m_any = _best(morning)
+            a_any = _best(afternoon)
+            cand = [x for x in (m_any, a_any) if x is not None]
+            if cand:
+                single_win = max(cand, key=lambda x: x[1])
+        if single_win is None:
+            w_best = _best(wide)
+            if w_best is not None:
+                single_win = w_best
+                src_prefix = "白天实测"
+            else:
+                single_win = max(segs, key=lambda x: x[1])
+                src_prefix = "最近有效段实测"
+        span = int(single_win[1] - single_win[0])
+        clip_secs = min(30, max(1, span - 4))
+        if clip_secs < 2:
+            return _fail(last_reason or "无回放段")
+        sz, dur, reason = self._pull_sample_clip(mac, single_win[0], single_win[1], clip_secs)
+        if sz > 0 and dur > 0:
+            return sz / dur, f"{src_prefix}({int(round(dur))}秒) · 爱家云回放实测", ""
+        return _fail(reason or last_reason or "样本过小")
 
     def _sample_live_playback_bps(self, cloud_devs: list[dict]) -> tuple[float, str]:
         """兼容旧接口：在给定摄像头列表中找前 2 台可采样的执行单台云回放实测。"""
@@ -1830,13 +2080,54 @@ class CameraBackupManager:
             mac = d.get("mac_id") if isinstance(d, dict) else ""
             if not mac:
                 continue
-            bps, src = self._sample_one_camera_bps(str(mac))
-            if bps > 0:
-                return bps, src
+            try:
+                res = self._sample_one_camera_bps(str(mac))
+            except Exception:
+                continue
+            if isinstance(res, (tuple, list)) and len(res) >= 2:
+                bps, src = float(res[0] or 0.0), str(res[1] or "")
+                if bps > 0:
+                    return bps, src
         return 0.0, ""
 
-    def probe_cameras_and_bitrate(self, sample_live: bool = True, progress_cb=None) -> dict:
-        """逐台检测全部云存摄像头真实码率并汇总：优先各自历史归档(>=600s)，否则并发云回放采样，失败回退均值。"""
+    @staticmethod
+    def _unpack_sample_result(res) -> tuple[float, str, str]:
+        if isinstance(res, (tuple, list)):
+            if len(res) >= 3:
+                try:
+                    return float(res[0] or 0.0), str(res[1] or ""), str(res[2] or "")
+                except (TypeError, ValueError):
+                    return 0.0, "", "采样异常"
+            if len(res) == 2:
+                try:
+                    return float(res[0] or 0.0), str(res[1] or ""), ""
+                except (TypeError, ValueError):
+                    return 0.0, "", "采样异常"
+        try:
+            if res is not None:
+                return float(res), "", ""
+        except (TypeError, ValueError):
+            pass
+        return 0.0, "", "采样异常"
+
+    def _invoke_sample_one(self, mac: str, name: str, target_secs: int = 20) -> tuple[float, str, str]:
+        try:
+            res = self._sample_one_camera_bps(mac, name=name, target_secs=target_secs)
+        except TypeError:
+            try:
+                res = self._sample_one_camera_bps(mac)
+            except Exception as exc:
+                return 0.0, "", sanitize_log_text(f"{type(exc).__name__}")[:80]
+        except Exception as exc:
+            return 0.0, "", sanitize_log_text(f"{type(exc).__name__}")[:80]
+        bps, src, reason = self._unpack_sample_result(res)
+        if reason:
+            reason = sanitize_log_text(str(reason))[:80]
+        return bps, src, reason
+
+    def probe_cameras_and_bitrate(self, sample_live: bool = True, progress_cb=None,
+                                  force_live: bool = False) -> dict:
+        """逐台检测全部云存摄像头真实码率：历史昼夜校准 + 双时段白天实测 + 自适应并发。"""
         if not self.yk.logged_in():
             return {"ok": False, "msg": "尚未登录移动爱家账号"}
         devs = self.yk.get_devices(force=True) or []
@@ -1857,13 +2148,13 @@ class CameraBackupManager:
                 "probed_count": 0,
                 "total_gb_per_hour": 0.0,
                 "total_gb_per_day": 0.0,
+                "probe_workers": 1,
             }
 
-        history_bps = self._history_per_camera_bps()
+        history_stats = self._history_per_camera_stats()
         measured: dict[str, tuple[float, str, str]] = {}
-        pending_names: dict[str, str] = {}
+        pending_names: dict[str, tuple[str, dict]] = {}
         done = 0
-        probed_count = 0
 
         def _emit_progress(name: str = ""):
             if progress_cb is not None:
@@ -1875,40 +2166,61 @@ class CameraBackupManager:
         for d in cloud_devs:
             mac = str(d.get("mac_id") or "")
             nm = self.device_name(mac, d)
-            if mac in history_bps:
-                measured[mac] = (history_bps[mac], "历史归档实测", nm)
-                probed_count += 1
-                done += 1
-                _emit_progress(nm)
-            else:
-                pending_names[mac] = nm
+            st = history_stats.get(mac) or {}
+            if st.get("has_full_day"):
+                bps_h = float(st.get("total_bps") or 0.0)
+                if bps_h > 0:
+                    measured[mac] = (bps_h, "历史归档实测(含白天)", nm)
+                    done += 1
+                    _emit_progress(nm)
+                    continue
+            # 夜间历史/无历史：进入实时白天补测（force_live=True 强制重新采样，不复用旧结果）
+            pending_names[mac] = (nm, st)
 
-        live_results: dict[str, tuple[float, str]] = {}
+        live_results: dict[str, tuple[float, str, str]] = {}
+        live_failures: dict[str, str] = {}
+        try:
+            with self.lock:
+                active_cnt = len(self.active)
+        except Exception:
+            active_cnt = 0
+        workers = 1 if active_cnt > 0 else 2
+        self._last_probe_workers = workers
         if pending_names:
             if sample_live:
                 try:
-                    with ThreadPoolExecutor(max_workers=3) as pool:
+                    with ThreadPoolExecutor(max_workers=workers) as pool:
                         futs = {
-                            pool.submit(self._sample_one_camera_bps, mac): (mac, nm)
-                            for mac, nm in pending_names.items()
+                            pool.submit(self._invoke_sample_one, mac, nm, 20): (mac, nm)
+                            for mac, (nm, _st) in pending_names.items()
                         }
                         for fut in as_completed(futs):
                             mac, nm = futs[fut]
                             try:
-                                bps, src = fut.result()
+                                bps, src, reason = fut.result()
                             except Exception:
-                                bps, src = 0.0, ""
+                                bps, src, reason = 0.0, "", "采样异常"
                             if bps > 0:
-                                live_results[mac] = (bps, src)
+                                live_results[mac] = (bps, src, reason)
+                            else:
+                                live_failures[mac] = reason or ""
+                                # 真实采样函数内部已写 1 行脱敏日志；若被外部 mock 返回失败原因，这里补写 1 行
+                                try:
+                                    is_real = getattr(self._sample_one_camera_bps, "__func__", None) is CameraBackupManager._sample_one_camera_bps
+                                except Exception:
+                                    is_real = False
+                                if reason and not is_real:
+                                    self.log(sanitize_log_text(f"[backup] 码率采样失败 {nm}: {reason}"))
                             done += 1
                             _emit_progress(nm)
                 except Exception:
-                    for mac, nm in pending_names.items():
+                    for mac, (nm, _st) in pending_names.items():
                         if mac not in live_results:
+                            live_failures.setdefault(mac, "采样异常")
                             done += 1
                             _emit_progress(nm)
             else:
-                for _mac, nm in pending_names.items():
+                for _mac, (nm, _st) in pending_names.items():
                     done += 1
                     _emit_progress(nm)
 
@@ -1922,27 +2234,41 @@ class CameraBackupManager:
             self._probed_per_bps = cache
 
         per_camera = []
-        total_gbh_raw = 0.0
         live_count = 0
         hist_count = 0
+        weighted_count = 0
+        night_fallback_count = 0
         for d in cloud_devs:
             mac = str(d.get("mac_id") or "")
             nm = self.device_name(mac, d)
+            st = history_stats.get(mac) or {}
             if mac in measured:
                 bps, src, _ = measured[mac]
                 hist_count += 1
                 cache[mac] = bps
             elif mac in live_results:
-                bps, src = live_results[mac]
-                live_count += 1
+                bps, src, _reason = live_results[mac]
+                if st.get("night_only") and float(st.get("night_bps") or 0.0) > 0:
+                    night_bps = float(st["night_bps"])
+                    bps = 0.5 * bps + 0.5 * night_bps
+                    src = "昼夜加权实测(白天+夜间历史)"
+                    weighted_count += 1
+                else:
+                    live_count += 1
                 cache[mac] = bps
             else:
-                if successes:
-                    bps, src = fallback_bps, "回退均值估算"
+                reason = live_failures.get(mac) or ""
+                if st.get("night_only") and float(st.get("night_bps") or 0.0) > 0:
+                    bps = float(st["night_bps"])
+                    src = "历史归档(仅夜间)"
+                    night_fallback_count += 1
+                elif successes:
+                    bps = fallback_bps
+                    src = f"回退均值({reason})" if reason else "回退均值估算"
                 else:
-                    bps, src = 0.45 * (1 << 30) / 3600.0, "默认估算(0.45 GB/h)"
+                    bps = 0.45 * (1 << 30) / 3600.0
+                    src = f"回退均值({reason} · 默认0.45 GB/h)" if reason else "默认估算(0.45 GB/h)"
             gbh_raw = max(0.08, min(3.0, bps * 3600.0 / float(1 << 30)))
-            total_gbh_raw += gbh_raw
             per_camera.append(
                 {
                     "mac": mac,
@@ -1955,14 +2281,21 @@ class CameraBackupManager:
                 }
             )
 
-        probed_count = hist_count + live_count
+        probed_count = sum(
+            1 for x in per_camera
+            if not str(x.get("source") or "").startswith(("回退均值", "默认估算"))
+        )
         total_gbh = round(sum(float(x.get("gb_per_hour") or 0) for x in per_camera), 2)
         avg_gbh = round(total_gbh / float(total), 2) if total > 0 else 0.45
         if probed_count == total and total > 0:
-            if live_count and hist_count:
+            if weighted_count:
+                src_label = "逐台实测（昼夜加权实测 + 历史归档/爱家云回放实测）"
+            elif live_count and hist_count:
                 src_label = "逐台实测（历史归档实测 + 爱家云回放实测）"
             elif live_count:
                 src_label = "逐台实测（爱家云回放实测）"
+            elif night_fallback_count:
+                src_label = "逐台历史归档实测（仅夜间）"
             else:
                 src_label = "逐台历史归档实测码率"
         elif probed_count > 0:
@@ -1982,6 +2315,7 @@ class CameraBackupManager:
             "probed_count": probed_count,
             "total_gb_per_hour": total_gbh,
             "total_gb_per_day": round(total_gbh * 24.0, 1),
+            "probe_workers": workers,
         }
 
     def estimate_day(self, date_str: str, macs: Optional[list[str]] = None) -> dict:

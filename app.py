@@ -90,7 +90,7 @@ except ImportError:
     qrcode = None
 
 APP_NAME = "移动爱家监控备份助手"
-APP_VERSION = "1.0.4"
+APP_VERSION = "1.0.5"
 GITHUB_REPO_URL = "https://github.com/wasaijichi/CMCC-yidongaijiabeifen-auto"
 GITHUB_AUTHOR = "Wasaijichi"
 AVAILABLE_DRIVES = [chr(c) for c in range(ord("M"), ord("Z") + 1)]
@@ -1463,7 +1463,9 @@ class SmartRecommendDialog(QDialog):
         self.lbl_cam_probe.setWordWrap(True)
         self.lbl_cam_probe.setStyleSheet("border:none; background:transparent; color:#0066D6; font-size:12px; font-weight:600;")
         pbl.addWidget(self.lbl_cam_probe, 1)
-        self.btn_auto_read = _btn("重新读取", "soft", self._auto_probe_cameras, "refresh")
+        self.btn_auto_read = _btn(
+            "重测各台码率", "soft", lambda *_args: self._auto_probe_cameras(force_live=True), "refresh"
+        )
         pbl.addWidget(self.btn_auto_read)
         lr.addWidget(probe_box)
         self._refresh_probe_banner()
@@ -1727,6 +1729,8 @@ class SmartRecommendDialog(QDialog):
             )
         if self._detected_gbh < 0.15 and "历史归档" in (self._detected_src or ""):
             banner += "\n（当前样本偏低，若为夜间静态画面，白天高峰码率通常高 2~3 倍，建议缓存适当留余量）"
+        if int(self._probed_count or 0) < int(self._detected_cams or 0):
+            banner += "\n（切到「单日容量预测」可看各台明细与未测原因，点「重测各台码率」可重试）"
         self.lbl_cam_probe.setText(banner)
 
     def _on_probe_progress(self, done: int, total: int, name: str = ""):
@@ -1759,7 +1763,41 @@ class SmartRecommendDialog(QDialog):
             "（可点击上方「实测预测单日空间」按日期查询精确录像时长与占用）"
         )
 
-    def _auto_probe_cameras(self):
+    def _needs_probe_missing(self) -> bool:
+        try:
+            logged = bool(self.mgr.yk.logged_in())
+        except Exception:
+            logged = False
+        return logged and (
+            int(self._probed_count or 0) < int(self._detected_cams or 0) or not self._per_camera
+        )
+
+    def _call_probe_mgr(self, sample_live=True, progress_cb=None, force_live=False):
+        try:
+            return self.mgr.probe_cameras_and_bitrate(
+                sample_live=sample_live, progress_cb=progress_cb, force_live=force_live
+            )
+        except TypeError:
+            return self.mgr.probe_cameras_and_bitrate(sample_live=sample_live, progress_cb=progress_cb)
+
+    def _apply_probe_result(self, res: dict):
+        if self._closed or not isinstance(res, dict) or not res.get("ok"):
+            return
+        self._detected_cams = max(1, int(res.get("cloud_cameras") or res.get("total_cameras") or 1))
+        self._detected_gbh = float(res.get("gb_per_hour") or 0.45)
+        self._detected_kbps = float(res.get("kbps") or 134.0)
+        self._detected_src = str(res.get("bitrate_source") or "自动实测")
+        self._per_camera = list(res.get("per_camera") or [])
+        self._probed_count = int(res.get("probed_count") or 0)
+        self._total_gb_day = float(
+            res.get("total_gb_per_day")
+            or sum(float(x.get("gb_per_day") or 0) for x in self._per_camera)
+        )
+        self._refresh_probe_banner()
+        self._fill_est_table_from_probe()
+        self._recalc()
+
+    def _auto_probe_cameras(self, force_live: bool = False):
         if self._closed:
             return
         if not self.mgr.yk.logged_in():
@@ -1777,7 +1815,9 @@ class SmartRecommendDialog(QDialog):
 
         def _work():
             try:
-                res = self.mgr.probe_cameras_and_bitrate(sample_live=True, progress_cb=_progress)
+                res = self._call_probe_mgr(
+                    sample_live=True, progress_cb=_progress, force_live=bool(force_live)
+                )
             except Exception as exc:
                 res = {"ok": False, "msg": str(exc)}
 
@@ -1785,23 +1825,11 @@ class SmartRecommendDialog(QDialog):
                 if self._closed:
                     return
                 self.btn_auto_read.setEnabled(True)
-                self.btn_auto_read.setText("重新读取")
+                self.btn_auto_read.setText("重测各台码率")
                 if not res.get("ok"):
                     self._refresh_probe_banner(err=str(res.get("msg") or "未知错误"))
                     return
-                self._detected_cams = max(1, int(res.get("cloud_cameras") or res.get("total_cameras") or 1))
-                self._detected_gbh = float(res.get("gb_per_hour") or 0.45)
-                self._detected_kbps = float(res.get("kbps") or 134.0)
-                self._detected_src = str(res.get("bitrate_source") or "自动实测")
-                self._per_camera = list(res.get("per_camera") or [])
-                self._probed_count = int(res.get("probed_count") or 0)
-                self._total_gb_day = float(
-                    res.get("total_gb_per_day")
-                    or sum(float(x.get("gb_per_day") or 0) for x in self._per_camera)
-                )
-                self._refresh_probe_banner()
-                self._fill_est_table_from_probe()
-                self._recalc()
+                self._apply_probe_result(res)
 
             self.bridge.call(_done)
 
@@ -1867,6 +1895,13 @@ class SmartRecommendDialog(QDialog):
                     self.lbl_speed_note.setText(note)
                     self.lbl_speed_note.setVisible(True)
                     self._recalc()
+                    if self._needs_probe_missing():
+                        probe_note = "网速已测，正在补测未实测摄像头码率..."
+                        if active_bg:
+                            probe_note += "（测速期间后台有活跃任务，实际空闲带宽可能更高）"
+                        self.lbl_speed_note.setText(probe_note)
+                        self.lbl_speed_note.setVisible(True)
+                        self._auto_probe_cameras(force_live=True)
                 else:
                     QMessageBox.warning(self, "测速未完成", str(res.get("err") or "未能测出有效速率，请手动输入宽带兆数"))
 
@@ -1920,8 +1955,7 @@ class SmartRecommendDialog(QDialog):
         self.btn_auto_read.setText("读取中...")
         self._run_day_estimate(auto_fill=True)
 
-    def _run_day_estimate(self, auto_fill: bool = False):
-        ds = self.ed_est_date.text().strip() or time.strftime("%Y-%m-%d", time.localtime(time.time() - 86400))
+    def _start_day_estimate_query(self, ds: str, auto_fill: bool = False):
         self.btn_run_est.setEnabled(False)
         self.lbl_est_total.setText(f"正在查询 {ds} 全部摄像头回放时段，请稍候...")
 
@@ -1936,7 +1970,7 @@ class SmartRecommendDialog(QDialog):
                     return
                 self.btn_run_est.setEnabled(True)
                 self.btn_auto_read.setEnabled(True)
-                self.btn_auto_read.setText("重新读取")
+                self.btn_auto_read.setText("重测各台码率")
                 if not res.get("ok"):
                     self.lbl_est_total.setText(f"查询失败：{res.get('msg') or '未知错误'}")
                     return
@@ -1970,6 +2004,36 @@ class SmartRecommendDialog(QDialog):
             self.bridge.call(_done)
 
         threading.Thread(target=_work, daemon=True).start()
+
+    def _run_day_estimate(self, auto_fill: bool = False):
+        ds = self.ed_est_date.text().strip() or time.strftime("%Y-%m-%d", time.localtime(time.time() - 86400))
+        self.btn_run_est.setEnabled(False)
+        if self._needs_probe_missing():
+            self.lbl_est_total.setText(f"正在后台补测未实测摄像头码率，随后查询 {ds} 单日容量...")
+
+            def _progress(done, total, name=""):
+                if self._closed:
+                    return
+                self.bridge.call(lambda d=done, t=total, n=name: self._on_probe_progress(d, t, n))
+
+            def _probe_work():
+                try:
+                    pres = self.mgr.probe_cameras_and_bitrate(sample_live=True, progress_cb=_progress)
+                except Exception as exc:
+                    pres = {"ok": False, "msg": str(exc)}
+
+                def _after_probe():
+                    if self._closed:
+                        return
+                    if isinstance(pres, dict) and pres.get("ok"):
+                        self._apply_probe_result(pres)
+                    self._start_day_estimate_query(ds, auto_fill)
+
+                self.bridge.call(_after_probe)
+
+            threading.Thread(target=_probe_work, daemon=True).start()
+            return
+        self._start_day_estimate_query(ds, auto_fill)
 
     def _apply_est_to_form(self):
         if not self._last_est:

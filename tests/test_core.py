@@ -882,14 +882,15 @@ class CoreUnitTests(unittest.TestCase):
             transfer_engine=self.engine,
             ffmpeg_getter=lambda: "fake_ffmpeg",
         )
-        # M1 有 600s+ 历史归档（125829 B/s ≈ 0.42 GB/h）；M2/M3 无历史，走并发实测
-        mgr.state["done"]["M1|1000|2800"] = {"bytes": 216 * 1024 * 1024, "cloud": "ok"}
+        # M1 有完整含白天历史归档（>=7200s 且白天 >=1800s）；M2/M3 无历史，走并发实测
+        hist_a, hist_b = day + 9 * 3600, day + 11 * 3600  # 09:00–11:00 白天 7200s
+        mgr.state["done"][f"M1|{hist_a}|{hist_b}"] = {"bytes": 216 * 1024 * 1024 * 4, "cloud": "ok"}
         m2_bps = 300 * 1024.0
         m3_bps = 150 * 1024.0
 
-        def fake_sample(mac, seconds=7):
+        def fake_sample(mac, name="", target_secs=20):
             bps = m2_bps if mac == "M2" else m3_bps
-            return bps, f"爱家云回放实测({seconds}秒样本)"
+            return bps, f"爱家云回放实测({target_secs}秒样本)", ""
 
         progress = []
         with mock.patch.object(mgr, "_sample_one_camera_bps", side_effect=fake_sample):
@@ -902,7 +903,7 @@ class CoreUnitTests(unittest.TestCase):
         self.assertEqual(res["probed_count"], 3)
         self.assertEqual(len(res["per_camera"]), 3)
         by_mac = {x["mac"]: x for x in res["per_camera"]}
-        self.assertEqual(by_mac["M1"]["source"], "历史归档实测")
+        self.assertEqual(by_mac["M1"]["source"], "历史归档实测(含白天)")
         self.assertIn("爱家云回放实测", by_mac["M2"]["source"])
         self.assertIn("爱家云回放实测", by_mac["M3"]["source"])
         self.assertAlmostEqual(by_mac["M1"]["bps"], 216 * 1024 * 1024 / 1800, delta=1.0)
@@ -944,9 +945,10 @@ class CoreUnitTests(unittest.TestCase):
 
         with mock.patch.object(mgr2, "_run_subprocess", side_effect=lambda cmd, **kw: fake_run(cmd, **kw)), \
              mock.patch.object(mgr2, "_probe_video_codec", return_value=("h264", "aac", 7.0)):
-            bps, src = mgr2._sample_one_camera_bps("M2")
+            bps, src, reason = mgr2._sample_one_camera_bps("M2")
         self.assertAlmostEqual(bps, 200 * 1024.0, delta=1024)
         self.assertIn("爱家云回放实测", src)
+        self.assertEqual(reason, "")
         self.assertEqual(picked2 and picked2[-1][0], "M2")
         self.assertGreaterEqual(picked2[-1][1], day_a, "应优先选择白天时段（08:00-18:00）片段")
         self.assertEqual([f for f in os.listdir(mgr2.tmp_dir) if f.endswith(".ts")], [])
@@ -958,8 +960,8 @@ class CoreUnitTests(unittest.TestCase):
             transfer_engine=self.engine,
             ffmpeg_getter=lambda: "fake_ffmpeg",
         )
-        mgr3.state["done"]["M1|1000|2800"] = {"bytes": 216 * 1024 * 1024, "cloud": "ok"}
-        with mock.patch.object(mgr3, "_sample_one_camera_bps", return_value=(0.0, "")):
+        mgr3.state["done"][f"M1|{hist_a}|{hist_b}"] = {"bytes": 216 * 1024 * 1024 * 4, "cloud": "ok"}
+        with mock.patch.object(mgr3, "_sample_one_camera_bps", return_value=(0.0, "", "")):
             r_fb = mgr3.probe_cameras_and_bitrate(sample_live=True)
         self.assertTrue(r_fb["ok"])
         self.assertEqual(r_fb["probed_count"], 1)
@@ -973,7 +975,7 @@ class CoreUnitTests(unittest.TestCase):
             transfer_engine=self.engine,
             ffmpeg_getter=lambda: "fake_ffmpeg",
         )
-        with mock.patch.object(mgr4, "_sample_one_camera_bps", return_value=(0.0, "")):
+        with mock.patch.object(mgr4, "_sample_one_camera_bps", return_value=(0.0, "", "")):
             r_def = mgr4.probe_cameras_and_bitrate(sample_live=True)
         self.assertEqual(r_def["probed_count"], 0)
         self.assertTrue(all(x["source"] == "默认估算(0.45 GB/h)" for x in r_def["per_camera"]))
@@ -3344,6 +3346,475 @@ class CoreUnitTests(unittest.TestCase):
         self.assertEqual([x for x in self.engine.journal.pending_tasks() if x.get("key") == jkey], [])
         self.assertTrue(self.transport.put_calls, "应触发真实分片 PUT 重传")
         self.assertIn(f"{mac}|{a}|{b}", mgr.state["done"])
+
+
+    def test_task009_dual_window_sampling_and_out_time_fallback(self):
+        """TASK-009 C1：上午+下午双时段各 20 秒采样、加权算码率、安全参数、out_time_us 兜底、.ts 清理。"""
+        now = time.time()
+        lt = time.localtime(now)
+        day_mid = int(time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, 0, 0, 0, 0, 0, -1)))
+        m_s, m_e = day_mid + 10 * 3600, day_mid + 11 * 3600  # 10:00–11:00
+        a_s, a_e = day_mid + 15 * 3600, day_mid + 16 * 3600  # 15:00–16:00
+        yk = _FakeYdkjClient()
+        channel_calls = []
+        yk.get_playback_channels = lambda mac, start, end: (
+            channel_calls.append((mac, start, end)) or [
+                {"start_time": m_s, "end_time": m_e},
+                {"start_time": a_s, "end_time": a_e},
+            ]
+        )
+        pb_calls = []
+        yk.create_playback = lambda mac, s, e: (
+            pb_calls.append((mac, s // 1000, e // 1000)) or {"url": "https://mock.komect.test/pb.m3u8"}
+        )
+        mgr = camera_backup.CameraBackupManager(
+            data_dir=str(self.base / "bk_t9_dual"), yk=yk, transfer_engine=self.engine,
+            ffmpeg_getter=lambda: "fake_ffmpeg", log_cb=lambda _m: None,
+        )
+        run_cmds = []
+
+        def fake_run(cmd, **kw):
+            run_cmds.append(list(cmd))
+            clip = int(cmd[cmd.index("-t") + 1])
+            bps = (100 * 1024.0) if len(run_cmds) == 1 else (300 * 1024.0)
+            Path(cmd[-1]).write_bytes(b"S" * int(clip * bps))
+            return 0, b"out_time_us=20000000\nprogress=end\n", b""
+
+        with mock.patch.object(mgr, "_run_subprocess", side_effect=fake_run), \
+             mock.patch.object(mgr, "_probe_video_codec", return_value=("h264", "aac", 20.0)):
+            bps, src, reason = mgr._sample_one_camera_bps("M1", name="客厅", target_secs=20)
+        self.assertEqual(reason, "")
+        self.assertAlmostEqual(bps, 204800.0, delta=1024)
+        self.assertIn("双时段白天实测", src)
+        self.assertIn("40秒", src)
+        self.assertEqual(len(channel_calls), 1)
+        self.assertAlmostEqual(channel_calls[0][1], now - 86400, delta=5)
+        self.assertAlmostEqual(channel_calls[0][2], now - 600, delta=5)
+        self.assertEqual(len(pb_calls), 2)
+        self.assertEqual(len(run_cmds), 2)
+        for (mac, s, e), cmd in zip(pb_calls, run_cmds):
+            self.assertEqual(mac, "M1")
+            self.assertEqual(e - s, 45, "每次应申请 clip_secs(20)+25=45 秒安全播放列表")
+            self.assertEqual(cmd[cmd.index("-t") + 1], "20")
+            for flag in ("-analyzeduration", "-probesize", "-reconnect", "-reconnect_streamed",
+                         "-reconnect_delay_max", "-rw_timeout", "-avoid_negative_ts",
+                         "-progress", "-nostats"):
+                self.assertIn(flag, cmd)
+            self.assertEqual(cmd[cmd.index("-progress") + 1], "pipe:1")
+            self.assertEqual(cmd[cmd.index("-rw_timeout") + 1], "25000000")
+        self.assertGreaterEqual(pb_calls[0][1], m_s)
+        self.assertLessEqual(pb_calls[0][2], m_e)
+        self.assertGreaterEqual(pb_calls[1][1], a_s)
+        self.assertLessEqual(pb_calls[1][2], a_e)
+        self.assertEqual([f for f in os.listdir(mgr.tmp_dir) if f.endswith(".ts")], [])
+
+        # out_time_us 兜底：_probe_video_codec 返回 0 时使用 FFmpeg -progress 的 out_time_us
+        yk2 = _FakeYdkjClient()
+        yk2.get_playback_channels = lambda mac, start, end: [{"start_time": m_s, "end_time": m_e}]
+        yk2.create_playback = lambda mac, s, e: {"url": "https://mock.komect.test/pb.m3u8"}
+        mgr2 = camera_backup.CameraBackupManager(
+            data_dir=str(self.base / "bk_t9_outtime"), yk=yk2, transfer_engine=self.engine,
+            ffmpeg_getter=lambda: "fake_ffmpeg", log_cb=lambda _m: None,
+        )
+
+        def fake_run_out(cmd, **kw):
+            Path(cmd[-1]).write_bytes(b"O" * (20 * 100 * 1024))
+            return 0, b"frame=1\nout_time_us=20000000\nprogress=end\n", b""
+
+        with mock.patch.object(mgr2, "_run_subprocess", side_effect=fake_run_out), \
+             mock.patch.object(mgr2, "_probe_video_codec", return_value=("hevc", "aac", 0.0)):
+            bps2, src2, reason2 = mgr2._sample_one_camera_bps("M2", name="门口")
+        self.assertEqual(reason2, "")
+        self.assertAlmostEqual(bps2, 100 * 1024.0, delta=256)
+        self.assertIn("白天实测", src2)
+        self.assertIn("20秒", src2)
+        self.assertEqual([f for f in os.listdir(mgr2.tmp_dir) if f.endswith(".ts")], [])
+
+    def test_task009_sampling_retry_failure_reasons_and_sanitized_logs(self):
+        """TASK-009 C1 补充：失败同段更早中点重试 1 次、失败原因透出到 source 与脱敏日志、临时文件零残留。"""
+        now = time.time()
+        lt = time.localtime(now)
+        day_mid = int(time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, 0, 0, 0, 0, 0, -1)))
+        m_s, m_e = day_mid + 10 * 3600, day_mid + 11 * 3600
+
+        # 1) 首次文件过小 -> 更早中点重试 1 次成功
+        yk = _FakeYdkjClient()
+        yk.get_playback_channels = lambda mac, start, end: [{"start_time": m_s, "end_time": m_e}]
+        pb = []
+        yk.create_playback = lambda mac, s, e: (
+            pb.append((mac, s // 1000, e // 1000)) or {"url": "https://mock.komect.test/pb.m3u8"}
+        )
+        logs = []
+        mgr = camera_backup.CameraBackupManager(
+            data_dir=str(self.base / "bk_t9_retry"), yk=yk, transfer_engine=self.engine,
+            ffmpeg_getter=lambda: "fake_ffmpeg", log_cb=logs.append,
+        )
+        calls = []
+
+        def fake_run(cmd, **kw):
+            calls.append(list(cmd))
+            if len(calls) == 1:
+                Path(cmd[-1]).write_bytes(b"x" * 1024)  # 样本过小
+                return 0, b"", b""
+            Path(cmd[-1]).write_bytes(b"S" * (30 * 100 * 1024))
+            return 0, b"", b""
+
+        with mock.patch.object(mgr, "_run_subprocess", side_effect=fake_run), \
+             mock.patch.object(mgr, "_probe_video_codec", return_value=("h264", "aac", 30.0)):
+            bps, src, reason = mgr._sample_one_camera_bps("M1", name="客厅")
+        self.assertEqual(reason, "")
+        self.assertAlmostEqual(bps, 100 * 1024.0, delta=256)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(pb), 2)
+        self.assertLess(pb[1][1], pb[0][1], "重试必须落在同一段更早的中点位置")
+        self.assertEqual([f for f in os.listdir(mgr.tmp_dir) if f.endswith(".ts")], [])
+
+        # 2) 无回放段 -> 明确原因 + 脱敏告警日志（原始异常里的签名 URL/手机号不得入日志）
+        yk2 = _FakeYdkjClient()
+        yk2.get_playback_channels = lambda mac, start, end: []
+        logs2 = []
+        mgr2 = camera_backup.CameraBackupManager(
+            data_dir=str(self.base / "bk_t9_noseg"), yk=yk2, transfer_engine=self.engine,
+            ffmpeg_getter=lambda: "fake_ffmpeg", log_cb=logs2.append,
+        )
+        bps2, src2, reason2 = mgr2._sample_one_camera_bps("M2", name="门口")
+        self.assertEqual((bps2, src2, reason2), (0.0, "", "无回放段"))
+        self.assertTrue(any("[backup] 码率采样失败 门口: 无回放段" in m for m in logs2))
+
+        # 3) 回放接口异常 -> 原因"回放接口失败"，重试 1 次，日志不含签名 URL/手机号
+        yk3 = _FakeYdkjClient()
+        yk3.get_playback_channels = lambda mac, start, end: [{"start_time": m_s, "end_time": m_e}]
+        pb3 = []
+        def bad_pb(mac, s, e):
+            pb3.append(1)
+            raise RuntimeError("https://cdn.test/x?session=abc&token=SECRET 13800138000 timeout")
+        yk3.create_playback = bad_pb
+        logs3 = []
+        mgr3 = camera_backup.CameraBackupManager(
+            data_dir=str(self.base / "bk_t9_failapi"), yk=yk3, transfer_engine=self.engine,
+            ffmpeg_getter=lambda: "fake_ffmpeg", log_cb=logs3.append,
+        )
+        bps3, src3, reason3 = mgr3._sample_one_camera_bps("M3", name="后院")
+        self.assertEqual((bps3, src3, reason3), (0.0, "", "回放接口失败"))
+        self.assertEqual(len(pb3), 2, "接口异常也必须在更早中点重试 1 次")
+        joined = "\n".join(logs3)
+        self.assertIn("码率采样失败 后院: 回放接口失败", joined)
+        self.assertNotIn("session=abc", joined)
+        self.assertNotIn("SECRET", joined)
+        self.assertNotIn("13800138000", joined)
+        self.assertNotIn("138****8000", joined)
+
+        # 4) 超时 -> 原因"拉流超时"
+        import subprocess as _sp
+        yk4 = _FakeYdkjClient()
+        yk4.get_playback_channels = lambda mac, start, end: [{"start_time": m_s, "end_time": m_e}]
+        yk4.create_playback = lambda mac, s, e: {"url": "https://mock.komect.test/pb.m3u8"}
+        logs4 = []
+        mgr4 = camera_backup.CameraBackupManager(
+            data_dir=str(self.base / "bk_t9_timeout"), yk=yk4, transfer_engine=self.engine,
+            ffmpeg_getter=lambda: "fake_ffmpeg", log_cb=logs4.append,
+        )
+        with mock.patch.object(mgr4, "_run_subprocess", side_effect=_sp.TimeoutExpired(["ffmpeg"], 45)):
+            bps4, src4, reason4 = mgr4._sample_one_camera_bps("M4", name="车库")
+        self.assertEqual((bps4, src4, reason4), (0.0, "", "拉流超时"))
+        self.assertTrue(any("码率采样失败 车库: 拉流超时" in m for m in logs4))
+        self.assertEqual([f for f in os.listdir(mgr4.tmp_dir) if f.endswith(".ts")], [])
+
+        # 5) probe 聚合失败回退 source 带具体原因
+        yk5 = _FakeYdkjClient()
+        yk5.get_devices = lambda force=False: [{"mac_id": "M5", "mac_name": "客厅", "cloud_status": 1}]
+        yk5.get_playback_channels = lambda mac, start, end: []
+        logs5 = []
+        mgr5 = camera_backup.CameraBackupManager(
+            data_dir=str(self.base / "bk_t9_probe_fail"), yk=yk5, transfer_engine=self.engine,
+            ffmpeg_getter=lambda: "fake_ffmpeg", log_cb=logs5.append,
+        )
+        res5 = mgr5.probe_cameras_and_bitrate(sample_live=True)
+        self.assertTrue(res5["ok"])
+        pc5 = res5["per_camera"][0]
+        self.assertIn("回退均值", pc5["source"])
+        self.assertIn("无回放段", pc5["source"])
+        self.assertEqual(res5["probed_count"], 0)
+        self.assertTrue(any("码率采样失败 客厅: 无回放段" in m for m in logs5))
+
+    def test_task009_history_day_night_weighting_calibration(self):
+        """TASK-009 C2：完整含白天历史直接采用；仅夜间历史自动补测白天并昼夜加权；失败退回仅夜间历史。"""
+        now = time.time()
+        lt = time.localtime(now)
+        day_mid = int(time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, 0, 0, 0, 0, 0, -1)))
+        GB = float(1 << 30)
+        yk = _FakeYdkjClient()
+        yk.get_devices = lambda force=False: [
+            {"mac_id": "MA", "mac_name": "客厅", "cloud_status": 1},
+            {"mac_id": "MB", "mac_name": "大门", "cloud_status": 1},
+            {"mac_id": "MC", "mac_name": "后院", "cloud_status": 1},
+        ]
+        mgr = camera_backup.CameraBackupManager(
+            data_dir=str(self.base / "bk_t9_hist"), yk=yk, transfer_engine=self.engine,
+            ffmpeg_getter=lambda: "fake_ffmpeg", log_cb=lambda _m: None,
+        )
+        day_bps_a = 0.30 * GB / 3600.0
+        a_s, a_e = day_mid + 9 * 3600, day_mid + 11 * 3600  # 7200s 全白天
+        mgr.state["done"][f"MA|{a_s}|{a_e}"] = {"bytes": int(day_bps_a * 7200), "cloud": "ok"}
+        night_bps_b = 0.09 * GB / 3600.0
+        b_s, b_e = day_mid + 1 * 3600, day_mid + 3 * 3600  # 7200s 全夜间
+        mgr.state["done"][f"MB|{b_s}|{b_e}"] = {"bytes": int(night_bps_b * 7200), "cloud": "ok"}
+        night_bps_c = 0.08 * GB / 3600.0
+        c_s, c_e = day_mid + 4 * 3600, day_mid + 5 * 3600  # 3600s 夜间 >=600s
+        mgr.state["done"][f"MC|{c_s}|{c_e}"] = {"bytes": int(night_bps_c * 3600), "cloud": "ok"}
+
+        stats = mgr._history_per_camera_stats()
+        self.assertTrue(stats["MA"]["has_full_day"])
+        self.assertEqual(stats["MA"]["day_secs"], 7200)
+        self.assertTrue(stats["MB"]["night_only"])
+        self.assertEqual(stats["MB"]["day_secs"], 0)
+        self.assertEqual(stats["MB"]["night_secs"], 7200)
+
+        day_bps_b = 0.31 * GB / 3600.0
+        sampled = []
+
+        def fake_sample(mac, name="", target_secs=20):
+            sampled.append(mac)
+            if mac == "MB":
+                return day_bps_b, "白天实测(30秒)", ""
+            if mac == "MC":
+                return 0.0, "", "拉流超时"
+            raise AssertionError("已有完整白天历史的摄像头不应重复采样")
+
+        with mock.patch.object(mgr, "_sample_one_camera_bps", side_effect=fake_sample):
+            res = mgr.probe_cameras_and_bitrate(sample_live=True, force_live=True)
+        self.assertTrue(res["ok"])
+        self.assertEqual(set(sampled), {"MB", "MC"}, "MA 已有完整白天历史应直接采用；MB/MC 需补测")
+        by = {x["mac"]: x for x in res["per_camera"]}
+        self.assertEqual(by["MA"]["source"], "历史归档实测(含白天)")
+        self.assertAlmostEqual(by["MA"]["bps"], day_bps_a, delta=2.0)
+        self.assertEqual(by["MB"]["source"], "昼夜加权实测(白天+夜间历史)")
+        self.assertAlmostEqual(by["MB"]["bps"], 0.5 * (day_bps_b + night_bps_b), delta=2.0)
+        self.assertAlmostEqual(by["MB"]["gb_per_hour"], 0.20, delta=0.01)
+        self.assertEqual(by["MC"]["source"], "历史归档(仅夜间)")
+        self.assertAlmostEqual(by["MC"]["gb_per_hour"], 0.08, delta=0.01)
+        self.assertEqual(res["probed_count"], 3)
+
+    def test_task009_adaptive_probe_concurrency_workers(self):
+        """TASK-009 C3：后台有活跃拉流时探测线程池降为 max_workers=1，空闲时为 2。"""
+        yk = _FakeYdkjClient()
+        yk.get_devices = lambda force=False: [
+            {"mac_id": "MX", "mac_name": "客厅", "cloud_status": 1},
+            {"mac_id": "MY", "mac_name": "门口", "cloud_status": 1},
+        ]
+        mgr = camera_backup.CameraBackupManager(
+            data_dir=str(self.base / "bk_t9_conc"), yk=yk, transfer_engine=self.engine,
+            ffmpeg_getter=lambda: "fake_ffmpeg", log_cb=lambda _m: None,
+        )
+        real_pool = camera_backup.ThreadPoolExecutor
+        workers_seen = []
+
+        class _RecPool:
+            def __init__(self, max_workers=None, *a, **kw):
+                workers_seen.append(max_workers)
+                self._p = real_pool(max_workers=max_workers, *a, **kw)
+
+            def __enter__(self):
+                return self._p.__enter__()
+
+            def __exit__(self, *exc):
+                return self._p.__exit__(*exc)
+
+            def submit(self, *a, **kw):
+                return self._p.submit(*a, **kw)
+
+        def fake_sample(mac, name="", target_secs=20):
+            return 200 * 1024.0, "白天实测(30秒) · 爱家云回放实测", ""
+
+        with mock.patch.object(camera_backup, "ThreadPoolExecutor", _RecPool), \
+             mock.patch.object(mgr, "_sample_one_camera_bps", side_effect=fake_sample):
+            mgr.active = {0: {"mac": "MX", "start": 100, "end": 200}}
+            r1 = mgr.probe_cameras_and_bitrate(sample_live=True)
+            self.assertEqual(workers_seen[-1], 1)
+            self.assertEqual(r1["probe_workers"], 1)
+            mgr.active = {}
+            r2 = mgr.probe_cameras_and_bitrate(sample_live=True)
+            self.assertEqual(workers_seen[-1], 2)
+            self.assertEqual(r2["probe_workers"], 2)
+        self.assertEqual([w for w in workers_seen], [1, 2])
+
+    def test_task009_smart_recommend_button_linkage_and_geometry(self):
+        """TASK-009 C4：测速/单日预测按钮自动补齐未测摄像头；顶部重测按钮 force_live；940×600 离屏无裁切。"""
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        import logging
+        import app
+        from PySide6.QtWidgets import QApplication
+
+        qapp = QApplication.instance() or QApplication([])
+
+        class _Yk:
+            def logged_in(self):
+                return True
+
+        class _Board:
+            def has_active_tasks(self):
+                return False
+
+        class _Transfer:
+            def __init__(self):
+                self.board = _Board()
+
+            def release_scheduled_backups(self):
+                return 0
+
+        class _Mgr:
+            def __init__(self, base_dir):
+                self.devices_seen = {"cloud": 10, "total": 10}
+                self.tmp_dir = str(base_dir)
+                self.speed = {}
+                self.yk = _Yk()
+                self.active = {}
+                self.transfer = _Transfer()
+                self.cfg = {
+                    "retain_days": 3, "upload_schedule_enabled": False,
+                    "upload_start_hour": 0, "upload_end_hour": 8,
+                    "upload_workers": 2, "workers": 2, "tmp_max_gb": 5,
+                    "cache_max_gb": 10, "min_free_gb": 5,
+                    "speedtest_url": camera_backup.DEFAULT_CONFIG["speedtest_url"],
+                }
+                self.order = []
+                self.probe_calls = []
+                self.estimate_calls = []
+
+            def get_config(self):
+                return dict(self.cfg)
+
+            def set_config(self, patch):
+                self.cfg.update(patch)
+                return dict(self.cfg)
+
+            def _bitrate_estimate(self):
+                return 0.30 * (1 << 30) / 3600.0, {}, "默认估算"
+
+            def probe_cameras_and_bitrate(self, sample_live=True, progress_cb=None, force_live=False):
+                self.order.append("probe")
+                self.probe_calls.append({"sample_live": sample_live, "force_live": force_live})
+                if progress_cb:
+                    progress_cb(1, 10, "客厅")
+                    progress_cb(10, 10, "门口")
+                per = [
+                    {"mac": f"M{i}", "name": f"摄像头{i}", "bps": 223696, "kbps": 218.5,
+                     "gb_per_hour": 0.30, "gb_per_day": 7.2, "source": "双时段白天实测(40秒)"}
+                    for i in range(10)
+                ]
+                return {
+                    "ok": True, "total_cameras": 10, "cloud_cameras": 10,
+                    "gb_per_hour": 0.30, "kbps": 218.5,
+                    "bitrate_source": "逐台实测（爱家云回放实测）",
+                    "per_camera": per, "probed_count": 10,
+                    "total_gb_per_hour": 3.0, "total_gb_per_day": 72.0, "probe_workers": 2,
+                }
+
+            def estimate_day(self, ds):
+                self.order.append("estimate")
+                self.estimate_calls.append(ds)
+                rows = [
+                    {"name": f"摄像头{i}", "segments": 2, "duration": 3600, "gb_per_hour": 0.30,
+                     "gb": 0.30, "missing_gb": 0.0, "missing_slices": 0}
+                    for i in range(10)
+                ]
+                return {
+                    "ok": True, "date": ds, "devices": rows,
+                    "total": {"devices": 10, "duration": 36000, "gb": 3.0,
+                              "missing_gb": 0.0, "avg_gb_per_hour_per_cam": 0.30},
+                    "bitrate_source": "逐台实测（爱家云回放实测）",
+                }
+
+            def speedtest(self, do_upload=True):
+                return {"ok": True, "speed": {"down": 10.7, "up": 4.5}}
+
+        mgr = _Mgr(self.base)
+        with mock.patch.object(app.QTimer, "singleShot"):
+            dlg = app.SmartRecommendDialog(None, mgr, lambda: None)
+        dlg.show()
+        qapp.processEvents()
+        try:
+            # 顶部按钮文案与固定尺寸/离屏几何无裁切
+            self.assertEqual(dlg.btn_auto_read.text(), "重测各台码率")
+            self.assertEqual((dlg.width(), dlg.height()), (940, 600))
+            self.assertTrue(bool(dlg.windowFlags() & app.Qt.MSWindowsFixedSizeDialogHint))
+            self.assertLessEqual(dlg.minimumSizeHint().width(), dlg.width())
+            self.assertLessEqual(dlg.minimumSizeHint().height(), dlg.height())
+            self.assertLessEqual(dlg.layout().minimumSize().width(), dlg.width())
+            self.assertLessEqual(dlg.layout().minimumSize().height(), dlg.height())
+            for i in range(dlg.tabs.count()):
+                dlg.tabs.setCurrentIndex(i)
+                qapp.processEvents()
+                p = dlg.tabs.widget(i)
+                self.assertLessEqual(p.minimumSizeHint().width(), p.width(), f"Tab{i} 宽度裁切")
+                self.assertLessEqual(p.minimumSizeHint().height(), p.height(), f"Tab{i} 高度裁切")
+            dlg.tabs.setCurrentIndex(0)
+            qapp.processEvents()
+            self.assertIn("切到「单日容量预测」可看各台明细与未测原因", dlg.lbl_cam_probe.text())
+            self.assertIn("点「重测各台码率」可重试", dlg.lbl_cam_probe.text())
+
+            # 联动 1：测速完成后自动补测 2/10 -> 10/10
+            dlg._probed_count = 2
+            dlg._detected_cams = 10
+            dlg._per_camera = [{"mac": "M0", "name": "摄像头0", "gb_per_hour": 0.30, "gb_per_day": 7.2,
+                                "source": "旧样本"}] * 2
+            mgr.probe_calls.clear()
+            mgr.order.clear()
+            dlg._run_speedtest_inline()
+            deadline = time.time() + 4.0
+            while time.time() < deadline and "已实测 10/10" not in dlg.lbl_cam_probe.text():
+                qapp.processEvents()
+                time.sleep(0.02)
+            qapp.processEvents()
+            self.assertTrue(any(c["force_live"] is True and c["sample_live"] is True for c in mgr.probe_calls))
+            self.assertIn("已实测 10/10 台云存摄像头", dlg.lbl_cam_probe.text())
+            self.assertIn("网速已测，正在补测未实测摄像头码率...", dlg.lbl_speed_note.text())
+
+            # 联动 2：单日容量预测先补测缺失摄像头再查询，并回写 Tab1 横幅
+            dlg._probed_count = 2
+            dlg._detected_cams = 10
+            dlg._per_camera = [{"mac": "M0", "name": "摄像头0", "gb_per_hour": 0.30, "gb_per_day": 7.2,
+                                "source": "旧样本"}] * 2
+            mgr.probe_calls.clear()
+            mgr.order.clear()
+            mgr.estimate_calls.clear()
+            dlg.ed_est_date.setText("2026-12-17")
+            dlg._run_day_estimate()
+            deadline = time.time() + 4.0
+            while time.time() < deadline and (not mgr.estimate_calls or dlg.tbl_est.rowCount() != 10):
+                qapp.processEvents()
+                time.sleep(0.02)
+            qapp.processEvents()
+            self.assertEqual(mgr.order[:2], ["probe", "estimate"], "必须先补测码率再执行单日预测")
+            self.assertEqual(mgr.estimate_calls[-1], "2026-12-17")
+            self.assertTrue(any(c["sample_live"] is True for c in mgr.probe_calls))
+            self.assertIn("已实测 10/10 台云存摄像头", dlg.lbl_cam_probe.text())
+            self.assertEqual(dlg.tbl_est.rowCount(), 10)
+            self.assertIn("合计", dlg.lbl_est_total.text())
+
+            # 顶部「重测各台码率」必须带 force_live=True
+            mgr.probe_calls.clear()
+            dlg.btn_auto_read.click()
+            deadline = time.time() + 3.0
+            while time.time() < deadline and not mgr.probe_calls:
+                qapp.processEvents()
+                time.sleep(0.02)
+            qapp.processEvents()
+            self.assertTrue(any(c["force_live"] is True for c in mgr.probe_calls))
+        finally:
+            try:
+                dlg.close()
+            except Exception:
+                pass
+            qapp.processEvents()
+            for h in list(logging.getLogger().handlers):
+                fn = getattr(h, "baseFilename", "")
+                if fn.startswith(str(self.base)):
+                    try:
+                        h.close()
+                    except Exception:
+                        pass
+                    logging.getLogger().removeHandler(h)
 
 
 if __name__ == "__main__":
